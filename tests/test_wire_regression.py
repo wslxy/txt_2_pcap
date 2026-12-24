@@ -5,7 +5,8 @@ import json
 import subprocess
 
 import pytest
-from scapy.layers.inet import IP, UDP, fragment
+from scapy.layers.inet import IP, TCP, UDP, fragment
+from scapy.layers.inet6 import IPv6, IPv6ExtHdrHopByHop
 from scapy.layers.l2 import Ether
 from scapy.packet import Raw
 from scapy.utils import PcapNgWriter
@@ -282,3 +283,20 @@ def test_websocket_upgrade_and_masked_frames(tmp_path):
     assert any(packet["protocol"] == "WebSocket" for packet in report["packets"])
     assert any(check["field"] == "websocket.accept" and check["status"] == "passed" for check in report["checks"])
     assert any(check["field"] == "websocket.frames" and check["status"] == "passed" for check in report["checks"])
+
+
+def test_ipv6_extension_chain_reaches_tcp(tmp_path):
+    capture = tmp_path / "ipv6-extension.pcap"
+    packet = (
+        Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+        / IPv6(src="2001:db8::1", dst="2001:db8::2")
+        / IPv6ExtHdrHopByHop()
+        / TCP(sport=40000, dport=80, flags="S", seq=1)
+    )
+    write_pcap(capture, [packet])
+    report = validation.validate_pcap(capture)
+    layer = report["packets"][0]["layers"]["IPv6"]
+    assert layer["extensions"][0]["type"] == "Hop-by-Hop"
+    assert layer["next_header"] == 6
+    assert report["packets"][0]["protocol"] == "TCP"
+    assert report["semantic_status"] == "passed"
