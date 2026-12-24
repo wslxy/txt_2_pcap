@@ -189,7 +189,7 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
   )
 }
 
-export function Dashboard({ projectId }: { projectId: string }) {
+export function Dashboard({ projectId, onOpenOnboarding }: { projectId: string; onOpenOnboarding?: () => void }) {
   const projects = useProjects()
   const templates = useTemplates(projectId)
   const tasks = useTasks(projectId)
@@ -203,10 +203,10 @@ export function Dashboard({ projectId }: { projectId: string }) {
     <div className="page dashboard">
       <header className="page-header">
         <h1>工作台</h1>
-        <Link className="btn primary" to="/builder">
-          <Plus />
-          新建会话
-        </Link>
+        <div className="row">
+          {onOpenOnboarding && <button type="button" className="btn" onClick={onOpenOnboarding}><Layers /> 新手指导</button>}
+          <Link className="btn primary" to="/builder"><Plus /> 新建会话</Link>
+        </div>
       </header>
       <div className="panel metrics">
         {stats.map(([name, count, Icon]) => (

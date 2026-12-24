@@ -16,6 +16,7 @@ import {
 import { useHealth, useProjects } from './api'
 import { Loading } from './ui'
 import { Dashboard, TaskList } from './Dashboard'
+import Onboarding, { ONBOARDING_STORAGE_KEY } from './Onboarding'
 
 const Builder = lazy(() => import('./Builder'))
 const Templates = lazy(() => import('./Templates'))
@@ -54,6 +55,7 @@ export default function App() {
   const location = useLocation()
   const [selected, setSelected] = useState(() => localStorage.getItem('studio.project') || 'default')
   const [expanded, setExpanded] = useState(false)
+  const [onboardingOpen, setOnboardingOpen] = useState(() => localStorage.getItem(ONBOARDING_STORAGE_KEY) !== 'done')
   const project = projects.data?.find((p) => p.id === selected) || projects.data?.[0]
   const projectId = project?.id || selected
   function switchProject(id: string) {
@@ -63,6 +65,14 @@ export default function App() {
     if (location.pathname.startsWith('/tasks/')) navigate('/tasks')
     else if (location.pathname.startsWith('/batch/')) navigate('/batch')
     else if (location.pathname === '/builder') navigate('/builder', { replace: true, state: null })
+  }
+  function completeOnboarding() {
+    localStorage.setItem(ONBOARDING_STORAGE_KEY, 'done')
+    setOnboardingOpen(false)
+  }
+  function navigateFromOnboarding(route: string) {
+    completeOnboarding()
+    navigate(route)
   }
   useEffect(() => {
     setExpanded(false)
@@ -137,7 +147,7 @@ export default function App() {
       <main key={projectId}>
         <Suspense fallback={<Loading />}>
           <Routes>
-            <Route path="/" element={<Dashboard projectId={projectId} />} />
+            <Route path="/" element={<Dashboard projectId={projectId} onOpenOnboarding={() => setOnboardingOpen(true)} />} />
             <Route
               path="/builder"
               element={
@@ -165,6 +175,7 @@ export default function App() {
           </Routes>
         </Suspense>
       </main>
+      <Onboarding open={onboardingOpen} onComplete={completeOnboarding} onNavigate={navigateFromOnboarding} />
     </>
   )
 }
