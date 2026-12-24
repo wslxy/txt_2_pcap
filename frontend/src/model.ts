@@ -68,6 +68,7 @@ export interface Scenario {
   response_status: number
   auto_content_length: boolean
   exchanges: HttpExchange[]
+  http_pipelining: boolean
   icmp_type: number | null
   icmp_code: number
   reply: boolean
@@ -110,6 +111,7 @@ export const defaults: Scenario = {
   response_status: 200,
   auto_content_length: true,
   exchanges: [],
+  http_pipelining: false,
   icmp_type: null,
   icmp_code: 0,
   reply: true,

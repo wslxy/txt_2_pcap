@@ -125,6 +125,7 @@ class SessionSpec(BaseModel):
     response_status: int = Field(default=200, ge=100, le=599)
     auto_content_length: bool = True
     exchanges: list[HttpExchange] = Field(default_factory=list, max_length=31)
+    http_pipelining: bool = False
     icmp_type: Byte | None = None
     icmp_code: Byte = 0
     reply: bool = True
@@ -394,15 +395,25 @@ def _tcp(spec: SessionSpec, rng: random.Random) -> list[Packet]:
             count += segments + max(0, segments - 1) // ack_every
     if count > MAX_PACKETS:
         raise ValueError(f"包数量超过 {MAX_PACKETS}，请增大 MSS 或缩小载荷")
-    for request, response in exchanges:
-        for reverse, message in ((False, request), (True, response)):
-            for index, offset in enumerate(range(0, len(message), chunk_size), 1):
-                end = offset + chunk_size
-                segment(reverse, "PA" if end >= len(message) else "A", message[offset:end])
-                if end < len(message) and index % ack_every == 0:
-                    segment(not reverse, "A")
-            if not reverse and message:
-                segment(True, "A")
+    def send_message(reverse: bool, message: bytes) -> None:
+        for index, offset in enumerate(range(0, len(message), chunk_size), 1):
+            end = offset + chunk_size
+            segment(reverse, "PA" if end >= len(message) else "A", message[offset:end])
+            if end < len(message) and index % ack_every == 0:
+                segment(not reverse, "A")
+        if not reverse and message:
+            segment(True, "A")
+
+    if spec.http_pipelining and spec.protocol == "http" and len(exchanges) > 1:
+        # Send all requests first, then responses in request order on one connection.
+        for request, _ in exchanges:
+            send_message(False, request)
+        for _, response in exchanges:
+            send_message(True, response)
+    else:
+        for request, response in exchanges:
+            send_message(False, request)
+            send_message(True, response)
     # The client acknowledges the last segment while initiating closure.
     segment(False, "FA")
     segment(True, "FA")

@@ -220,3 +220,65 @@ def test_pcapng_metadata_and_block_integrity(tmp_path):
     assert report["passed"] and report["packets"][0]["layers"]["PCAPNG"]["comment"] == "example"
     path.write_bytes(path.read_bytes()[:-4] + b"\0" * 4)
     assert not validation.validate_pcap(path)["passed"]
+
+
+def test_websocket_upgrade_and_masked_frames(tmp_path):
+    import base64
+    import hashlib
+    from scapy.layers.inet import IP, TCP
+    from scapy.layers.l2 import Ether
+    from scapy.packet import Raw
+
+    key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode("ascii")
+    request = (
+        f"GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\n"
+        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    ).encode()
+    response = (
+        f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    ).encode()
+
+    def ws_frame(payload: bytes, opcode: int, masked: bool, mask: bytes = b"abcd") -> bytes:
+        first = 0x80 | opcode
+        if not masked:
+            return bytes((first, len(payload))) + payload
+        encoded = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+        return bytes((first, 0x80 | len(payload))) + mask + encoded
+
+    client_data = request + ws_frame(b"hello", 1, True)
+    server_data = response + ws_frame(b"world", 1, False)
+    client_data += ws_frame(b"ping", 9, True)
+    server_data += ws_frame(b"ping", 10, False)
+    client_ip, server_ip = "192.0.2.10", "203.0.113.10"
+    client_mac, server_mac = "02:00:00:00:00:01", "02:00:00:00:00:02"
+    cseq, sseq = 100, 200
+    packets = []
+
+    def packet(reverse, flags, seq, ack, payload=b""):
+        src, dst = (server_ip, client_ip) if reverse else (client_ip, server_ip)
+        smac, dmac = (server_mac, client_mac) if reverse else (client_mac, server_mac)
+        layer = Ether(src=smac, dst=dmac) / IP(src=src, dst=dst, ttl=64) / TCP(
+            sport=80 if reverse else 40000, dport=40000 if reverse else 80,
+            flags=flags, seq=seq, ack=ack, window=8192,
+        )
+        return layer / Raw(load=payload) if payload else layer
+
+    packets.extend([packet(False, "S", cseq, 0), packet(True, "SA", sseq, cseq + 1), packet(False, "A", cseq + 1, sseq + 1)])
+    cseq += 1; sseq += 1
+    packets.append(packet(False, "PA", cseq, sseq, client_data)); cseq += len(client_data)
+    packets.append(packet(True, "A", sseq, cseq))
+    packets.append(packet(True, "PA", sseq, cseq, server_data)); sseq += len(server_data)
+    packets.append(packet(False, "A", cseq, sseq))
+    packets.extend([packet(False, "FA", cseq, sseq), packet(True, "FA", sseq, cseq + 1), packet(False, "A", cseq + 1, sseq + 1)])
+    for index, frame in enumerate(packets):
+        frame.time = 100 + index * 0.01
+    capture = tmp_path / "websocket.pcap"
+    write_pcap(capture, packets)
+    report = validation.validate_pcap(capture)
+    assert report["passed"], [check for check in report["checks"] if check["status"] == "failed"]
+    assert report["counts"]["failed"] == 0
+    assert any(packet["protocol"] == "WebSocket" for packet in report["packets"])
+    assert any(check["field"] == "websocket.accept" and check["status"] == "passed" for check in report["checks"])
+    assert any(check["field"] == "websocket.frames" and check["status"] == "passed" for check in report["checks"])

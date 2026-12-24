@@ -100,11 +100,11 @@ assert len(packets) == task["packet_count"] == 9
 | 网络 | client_ip、server_ip、client_mac、server_mac、client_port、server_port、ttl、vlan、vlan_priority |
 | 时间与随机数 | seed、start_time 秒、interval 秒 |
 | TCP | tcp_mode 取 full、handshake 或 rst。window、mss、tcp_timestamp、client_isn、server_isn |
-| HTTP | method、url、host、request_headers、response_headers、response_status、auto_content_length、request_body、response_body、exchanges |
+| HTTP | method、url、host、request_headers、response_headers、response_status、auto_content_length、request_body、response_body、exchanges、http_pipelining |
 | 其他 | icmp_type、icmp_code、reply、dns_name、dns_answer、mqtt_client_id、modbus_unit、modbus_register、modbus_value |
 | 专家编辑 | overrides 数组，每项指定从 1 开始的 index，可修改 time、src、dst、src_mac、dst_mac、ttl、sport、dport、flags、seq、ack、window、icmp_type、icmp_code、payload_hex |
 
-多轮 HTTP/1.1 使用 `scenario.exchanges` 追加最多 31 轮，第一轮沿用上面的基础字段，要求开启自动长度。各轮共用地址、端口和 TCP 连接，按请求顺序配对。例如把以下请求提交到 `POST /jobs`，在同一连接中依次访问两条路径。
+多轮 HTTP/1.1 使用 `scenario.exchanges` 追加最多 31 轮，第一轮沿用上面的基础字段，要求开启自动长度。`http_pipelining=true` 时会先发送所有请求，再按顺序发送响应，用于验证 HTTP/1.1 流水线。默认值为 false。验证器会重组同一 TCP 连接中的请求和响应，检查响应数量、Content-Length、分块正文和顺序。流水线仍受单文件 5000 帧限制。各轮共用地址、端口和 TCP 连接，按请求顺序配对。例如把以下请求提交到 `POST /jobs`，在同一连接中依次访问两条路径。
 
 ~~~json
 {

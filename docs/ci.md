@@ -4,7 +4,7 @@
 
 | 环境 | 内容 | 产物 |
 |---|---|---|
-| Ubuntu，Python 3.11、3.12、3.13 和 Windows，Python 3.13 | 安装 Python 开发依赖并执行 pip check，Node.js 22 安装锁定依赖，Python 编译、pytest、CLI 严格编码冒烟、TypeScript 类型检查、Vite 生产构建 | 每个环境独立的 reports 归档，包含 `.test-tmp/pytest.xml` |
+| Ubuntu，Python 3.11、3.12、3.13 和 Windows，Python 3.13 | 使用 `constraints.txt` 安装已验证的 Python 依赖，执行 pip check，Node.js 22 安装锁定依赖，Python 编译、pytest、CLI 严格编码冒烟、TypeScript 类型检查、Vite 生产构建 | 每个环境独立的 reports 归档，包含 `.test-tmp/pytest.xml` |
 | 上述 Ubuntu Python 3.13 环境 | 额外安装 Chromium，连接隔离的本机 Uvicorn 执行 Playwright，成功后构建发布包 | 浏览器 JUnit XML、失败时的截图，成功时另有 studio-bundle |
 
 缺少 TShark 时，两条依赖真实工具的测试可跳过。Scapy 验证、模拟外部差异检查和构建仍会执行。对照结果应以实际安装 TShark 的验收记录为准。
@@ -29,7 +29,7 @@ Pop-Location
 npm --prefix frontend run test:e2e
 ~~~
 
-Linux 和 macOS 使用 .venv/bin/python，进入 frontend 安装 Chromium 后回到仓库根目录。Linux 运行器上使用 `npx playwright install --with-deps chromium`。单独验证外部工具对照时运行 `python -m pytest tests/test_wire_regression.py -q -s -rs`，核对是否出现跳过。
+Linux 和 macOS 使用 .venv/bin/python，进入 frontend 安装 Chromium 后回到仓库根目录。`requirements*.txt` 保留兼容范围，实际安装由根目录的 `constraints.txt` 固定。升级 Python 依赖时，先在 Python 3.11、3.12、3.13 和 Windows smoke 矩阵通过，再更新 constraints 文件和验收记录。Linux 运行器上使用 `npx playwright install --with-deps chromium`。单独验证外部工具对照时运行 `python -m pytest tests/test_wire_regression.py -q -s -rs`，核对是否出现跳过。
 
 ## 核对打包结果
 

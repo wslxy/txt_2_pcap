@@ -231,6 +231,17 @@ export default function Builder({ projectId, project }: { projectId: string; pro
                   resetResult()
                 }}
               />
+              {spec.protocol === 'http' && spec.exchanges.length > 1 && (
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={spec.http_pipelining}
+                    onChange={(event) => update({ http_pipelining: event.target.checked })}
+                  />
+                  HTTP 流水线
+                  <span className="muted">先发送多轮请求，再按顺序返回响应</span>
+                </label>
+              )}
             </div>
           )}
         </div>

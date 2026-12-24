@@ -1,6 +1,7 @@
 """Read classic PCAP records and independently verify their serialized bytes."""
 from __future__ import annotations
 
+import base64
 import hashlib
 from ipaddress import ip_address
 import html
@@ -32,6 +33,59 @@ _MAGIC = {
     b"\xd4\xc3\xb2\xa1": ("<", 1_000_000), b"\xa1\xb2\xc3\xd4": (">", 1_000_000),
     b"\x4d\x3c\xb2\xa1": ("<", 1_000_000_000), b"\xa1\xb2\x3c\x4d": (">", 1_000_000_000),
 }
+
+_IPV6_EXTENSION_NAMES = {
+    0: "Hop-by-Hop",
+    43: "Routing",
+    44: "Fragment",
+    50: "ESP",
+    51: "AH",
+    60: "Destination",
+    135: "Mobility",
+    139: "HIP",
+    140: "Shim6",
+}
+
+
+def _ipv6_chain(data: bytes, start: int = 0) -> tuple[int, int, list[dict], str | None]:
+    """Return final next-header, transport offset, and bounded extension metadata."""
+    if len(data) - start < 40:
+        return -1, start, [], "IPv6 首部被截断"
+    if data[start] >> 4 != 6:
+        return -1, start, [], "IPv6 版本无效"
+    next_header = data[start + 6]
+    cursor = start + 40
+    extensions = []
+    while next_header in _IPV6_EXTENSION_NAMES:
+        name = _IPV6_EXTENSION_NAMES[next_header]
+        if len(data) - cursor < 2:
+            return next_header, cursor, extensions, f"IPv6 {name} 扩展首部被截断"
+        original = next_header
+        next_header = data[cursor]
+        if original == 44:
+            length = 8
+            if len(data) - cursor < length:
+                return next_header, cursor, extensions, "IPv6 Fragment 扩展首部被截断"
+            fragment = struct.unpack_from("!H", data, cursor + 2)[0]
+            extensions.append({
+                "type": name,
+                "next_header": next_header,
+                "length": length,
+                "offset": (fragment >> 3) & 8191,
+                "more": bool(fragment & 1),
+            })
+        elif original == 51:
+            length = (data[cursor + 1] + 2) * 4
+            extensions.append({"type": name, "next_header": next_header, "length": length})
+        else:
+            length = (data[cursor + 1] + 1) * 8
+            extensions.append({"type": name, "next_header": next_header, "length": length})
+        if length < 8 or cursor + length > len(data):
+            return next_header, cursor, extensions, f"IPv6 {name} 扩展首部长度无效"
+        cursor += length
+        if len(extensions) > 16:
+            return next_header, cursor, extensions, "IPv6 扩展首部数量超过限制"
+    return next_header, cursor, extensions, None
 
 
 class ValidationReport(TypedDict):
@@ -199,6 +253,27 @@ def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet
             "header_length": 40, "payload_length": outer.plen,
         }
     transport = outer.payload
+    if isinstance(outer, IPv6):
+        try:
+            next_header, offset, extensions, error = _ipv6_chain(raw, 14 + (4 if Dot1Q in frame else 0))
+            layers["IPv6"]["extensions"] = extensions
+            layers["IPv6"]["header_length"] = offset - (14 + (4 if Dot1Q in frame else 0))
+            layers["IPv6"]["next_header"] = next_header
+            if error:
+                layers["IPv6"]["extension_error"] = error
+            # Let Scapy decode transport if the extension chain ends in a known layer.
+            candidate = frame.payload
+            if Dot1Q in frame:
+                candidate = candidate.payload
+            candidate = candidate.payload
+            for _ in extensions:
+                candidate = candidate.payload if hasattr(candidate, "payload") else candidate
+            if next_header == 6 and TCP in candidate:
+                transport = candidate[TCP]
+            elif next_header == 17 and UDP in candidate:
+                transport = candidate[UDP]
+        except (IndexError, TypeError, ValueError, struct.error):
+            layers["IPv6"]["extension_error"] = "IPv6 扩展首部无法解析"
     if isinstance(transport, (TCP, UDP)):
         row.update(sport=transport.sport, dport=transport.dport)
         if isinstance(transport, TCP):
@@ -342,13 +417,27 @@ def _verify_frame(raw: bytes, row: dict, checks: _Checks, fragments: Fragments |
                 row[field_name] = complete[field_name]
             layers.update({k: v for k, v in complete["layers"].items() if k not in layers})
             return content
+    transport_offset = size
     protocol = ip[6 if ipv6 else 9]
+    if ipv6:
+        protocol, transport_offset, extensions, extension_error = _ipv6_chain(ip)
+        if extensions:
+            layers.setdefault("IPv6", {})["extensions"] = extensions
+            layers["IPv6"]["header_length"] = transport_offset
+        if extension_error:
+            checks.add("skipped", i, "ip.protocol", "完整 IPv6 扩展链", extension_error,
+                       "IPv6 扩展首部无法完整解析", "检查扩展首部长度和抓包截断")
+            return None
+        if any(item["type"] == "Fragment" and (item.get("offset", 0) or item.get("more")) for item in extensions):
+            checks.add("skipped", i, "ip.fragment", "已重组 IPv6 分片", extensions,
+                       "IPv6 分片未进行上层重组", "补齐分片后在 Wireshark 中复核")
+            return None
     if protocol not in (6, 17, 58 if ipv6 else 1):
         checks.add("skipped", i, "ip.protocol", "TCP / UDP / ICMP", protocol,
                    "该上层协议或扩展首部未检查", "可在 Wireshark 中复核")
         return None
     checks.add("passed", i, "ip.protocol", "TCP / UDP / ICMP", protocol, "上层协议与首部匹配")
-    segment = ip[size:total]
+    segment = ip[transport_offset:total]
     pseudo = (ip[8:40] + struct.pack("!I3xB", len(segment), protocol) if ipv6
               else ip[12:20] + struct.pack("!BBH", 0, protocol, len(segment)))
     if protocol in (1, 58):
@@ -522,13 +611,18 @@ class _Connection:
                 group = self.segments[name in {"reply_unit", "value"}]
                 checks.check(group[0][0]["index"], "scenario.modbus." + name, want, actual, "核对 Modbus 参数")
         if not application:
-            if b" HTTP/1." in request[:8192] or response.startswith(b"HTTP/1."):
+            if b"Sec-WebSocket-Key:" in request and b"101 Switching Protocols" in response:
+                application = "websocket"
+            elif b" HTTP/1." in request[:8192] or response.startswith(b"HTTP/1."):
                 application = "http"
             elif request.startswith(b"\x10") and b"MQTT" in request[:12]:
                 application = "mqtt"
             elif len(request) == 12 and request[2:6] == b"\x00\x00\x00\x06" and request[7] == 3:
                 application = "modbus"
-        if application not in {"http", "mqtt", "modbus"}:
+        if application not in {"http", "mqtt", "modbus", "websocket"}:
+            return
+        if application == "websocket":
+            _websocket_stream(checks, self.segments, request, response)
             return
         if application == "http":
             _http_stream(checks, self.segments, request, response, expected)
@@ -650,6 +744,123 @@ def _http_stream(checks, segments, request: bytes, response: bytes, expected: Se
     if methods and responses != len(methods):
         checks.add('failed' if expected else 'warning', segments[0][0][0]['index'], 'http.exchange_count',
                    len(methods), responses, 'HTTP 请求与最终响应数量不同', '核对临时响应及缺失的会话数据')
+
+
+_WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _ws_headers(data: bytes) -> tuple[bytes, dict[str, str], int]:
+    end = data.find(b"\r\n\r\n")
+    if end < 0:
+        return data, {}, len(data)
+    header = data[:end + 4]
+    lines = header.decode("iso-8859-1", "replace").split("\r\n")
+    fields = {}
+    for line in lines[1:]:
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key.strip().lower()] = value.strip()
+    return header, fields, end + 4
+
+
+def _websocket_stream(checks, segments, request: bytes, response: bytes) -> bool:
+    """Validate a WebSocket upgrade and RFC 6455 frames on both directions."""
+    req_header, req_fields, req_end = _ws_headers(request)
+    rsp_header, rsp_fields, rsp_end = _ws_headers(response)
+    if not (req_header.startswith(b"GET ") and rsp_header.startswith(b"HTTP/1.1 101")):
+        return False
+    upgrade = req_fields.get("upgrade", "").lower() == "websocket" and rsp_fields.get("upgrade", "").lower() == "websocket"
+    connection = "upgrade" in req_fields.get("connection", "").lower() and "upgrade" in rsp_fields.get("connection", "").lower()
+    key = req_fields.get("sec-websocket-key", "").encode("ascii", "ignore")
+    try:
+        decoded = base64.b64decode(key, validate=True)
+    except (ValueError, base64.binascii.Error):
+        decoded = b""
+    accept = base64.b64encode(hashlib.sha1(key + _WS_GUID).digest()).decode("ascii") if key else ""
+    checks.check(segments[0][0][0]["index"], "websocket.upgrade", True, upgrade and connection,
+                 "检查 Upgrade 和 Connection 首部")
+    checks.check(segments[0][0][0]["index"], "websocket.key", 16, len(decoded),
+                 "Sec-WebSocket-Key 必须是 16 字节随机值", valid=len(decoded) == 16)
+    checks.check(segments[1][0][0]["index"] if segments[1] else segments[0][0][0]["index"],
+                 "websocket.accept", accept, rsp_fields.get("sec-websocket-accept", ""),
+                 "按 RFC 6455 校验 Sec-WebSocket-Accept", valid=bool(accept))
+    _http(checks, segments[0][0][0]["index"], req_header, False, False)
+    if segments[1]:
+        _http(checks, segments[1][0][0]["index"], rsp_header, True, False)
+
+    def row_for(group, offset):
+        if not group:
+            return None
+        anchor = group[0][0]["seq"]
+        for row, chunk in group:
+            start = _sequence_delta(row["seq"], anchor)
+            if start <= offset < start + len(chunk):
+                return row
+        return group[0][0]
+
+    def parse_frames(group, data, start, client):
+        cursor = start
+        offset = start
+        fragmented = None
+        frame_count = 0
+        while cursor < len(data):
+            frame_count += 1
+            if frame_count > 4096 or len(data) - cursor < 2:
+                checks.add("failed", group[0][0]["index"], "websocket.frame", "完整帧", "截断", "WebSocket 帧首部不完整", "检查抓包是否截断")
+                return
+            first, second = data[cursor], data[cursor + 1]
+            fin, opcode, masked, length = bool(first & 0x80), first & 0x0F, bool(second & 0x80), second & 0x7F
+            pos = cursor + 2
+            if length == 126:
+                if len(data) - pos < 2: return
+                length = int.from_bytes(data[pos:pos + 2], "big"); pos += 2
+            elif length == 127:
+                if len(data) - pos < 8: return
+                length = int.from_bytes(data[pos:pos + 8], "big"); pos += 8
+                if length >> 63: length = -1
+            if length < 0 or length > 16 * 1024 * 1024:
+                checks.add("failed", group[0][0]["index"], "websocket.length", "<= 16 MiB", length, "WebSocket 帧长度无效", "限制单帧载荷")
+                return
+            key_len = 4 if masked else 0
+            if len(data) - pos < key_len + length:
+                checks.add("failed", group[0][0]["index"], "websocket.frame", "完整载荷", "截断", "WebSocket 帧载荷不完整", "检查抓包是否截断")
+                return
+            mask = data[pos:pos + 4] if masked else b""; pos += key_len
+            payload = data[pos:pos + length]
+            if masked:
+                payload = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+            control = opcode >= 8
+            valid_opcode = opcode in (0, 1, 2, 8, 9, 10)
+            checks.check(group[0][0]["index"], "websocket.opcode", "0,1,2,8,9,10", opcode, "检查 WebSocket 操作码", valid=valid_opcode)
+            checks.check(group[0][0]["index"], "websocket.mask", client, masked, "客户端帧必须掩码，服务端帧不应掩码")
+            if control:
+                checks.check(group[0][0]["index"], "websocket.control", "FIN 且 <=125", (fin, length), "控制帧不能分片", valid=fin and length <= 125)
+            if opcode == 0 and fragmented is None:
+                checks.add("failed", group[0][0]["index"], "websocket.continuation", "已有数据帧", "无起始帧", "Continuation 帧顺序无效")
+            if opcode in (1, 2) and fragmented is not None:
+                checks.add("failed", group[0][0]["index"], "websocket.fragmentation", "完成前禁止新数据帧", opcode, "数据帧交错分片", "先结束当前消息")
+            if opcode in (1, 2) and not fin: fragmented = opcode
+            elif opcode == 0 and fin: fragmented = None
+            if opcode == 1:
+                try: payload.decode("utf-8")
+                except UnicodeDecodeError: checks.add("failed", group[0][0]["index"], "websocket.text_utf8", "合法 UTF-8", "invalid", "文本帧编码无效")
+            row = row_for(group, cursor - start)
+            if row is not None:
+                row["protocol"] = "WebSocket"
+                detail = {"fin": fin, "opcode": opcode, "masked": masked, "payload_length": length, "frame_index": frame_count}
+                existing = row["layers"].get("WebSocket")
+                if existing and "frames" in existing:
+                    existing["frames"].append(detail)
+                elif existing:
+                    row["layers"]["WebSocket"] = {**existing, "frames": [existing, detail]}
+                else:
+                    row["layers"]["WebSocket"] = detail
+            cursor = pos + length
+        checks.add("passed", group[0][0]["index"], "websocket.frames", ">= 1", frame_count, "WebSocket 帧解析完成")
+
+    parse_frames(segments[0], request, req_end, True)
+    parse_frames(segments[1], response, rsp_end, False)
+    return True
 
 
 def _chunk_length(body: bytes) -> int | None:
