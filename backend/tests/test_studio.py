@@ -100,6 +100,8 @@ def test_corrupt_capture_and_expert_edits_cannot_pass(api):
 
 def test_local_boundaries_and_input_errors(api):
     assert api.get("/api/health", headers={"host": "outside.example"}).status_code == 403
+    ready = api.get("/api/ready")
+    assert ready.status_code == 200 and ready.json()["ready"] and ready.json()["schema_version"] == 2
     assert api.get("/api/health", headers={"origin": "https://outside.example"}).status_code == 403
     assert api.get("/api/tasks/missing/files/pcap").status_code == 404
     assert api.delete("/api/projects/default").status_code == 409

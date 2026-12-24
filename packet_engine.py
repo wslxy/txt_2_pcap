@@ -80,6 +80,18 @@ class PacketSpec(BaseModel):
         return self
 
 
+class HttpExchange(BaseModel):
+    """Additional request and response on an existing HTTP/1.1 connection."""
+    model_config = ConfigDict(extra="forbid")
+    method: str = Field(default="GET", min_length=1, max_length=64)
+    url: str = Field(default="/", min_length=1, max_length=8192)
+    request_headers: str = Field(default="", max_length=65535)
+    response_headers: str = Field(default="", max_length=65535)
+    request_body: Body = ""
+    response_body: Body = ""
+    response_status: int = Field(default=200, ge=200, le=599)
+
+
 class SessionSpec(BaseModel):
     """One immutable-in-use description, including reproducibility parameters."""
 
@@ -112,6 +124,7 @@ class SessionSpec(BaseModel):
     response_body: Body = "hello"
     response_status: int = Field(default=200, ge=100, le=599)
     auto_content_length: bool = True
+    exchanges: list[HttpExchange] = Field(default_factory=list, max_length=31)
     icmp_type: Byte | None = None
     icmp_code: Byte = 0
     reply: bool = True
@@ -134,6 +147,11 @@ class SessionSpec(BaseModel):
             raise ValueError("客户端和服务端的 IP 地址版本必须一致")
         if self.protocol == "arp" and self.ipv6:
             raise ValueError("ARP 仅适用于 IPv4")
+        if self.exchanges:
+            if self.protocol != "http" or not self.auto_content_length:
+                raise ValueError("多轮会话要求 HTTP 自动计算消息长度")
+            if sum(len(item.model_dump_json().encode()) for item in self.exchanges) > 2 * MAX_PAYLOAD:
+                raise ValueError("附加 HTTP 消息过大")
         for body in (self.request_body, self.response_body):
             if calculate_tcp_length(body) > MAX_PAYLOAD:
                 raise ValueError(f"载荷长度超过 {MAX_PAYLOAD} 字节")
@@ -352,28 +370,39 @@ def _tcp(spec: SessionSpec, rng: random.Random) -> list[Packet]:
         segment(True, "RA")
         return packets
 
-    request, response = _tcp_messages(spec)
+    exchanges = [_tcp_messages(spec)]
+    for extra in spec.exchanges:
+        exchange = spec.model_copy(update=extra.model_dump())
+        exchanges.append(_tcp_messages(exchange))
+    if spec.exchanges:
+        for request, response in exchanges[:-1]:
+            headers = request.split(b'\r\n\r\n', 1)[0] + b'\r\n' + response.split(b'\r\n\r\n', 1)[0]
+            if b'HTTP/1.0' in headers or re.search(rb'(?im)^connection:\s*close', headers):
+                raise ValueError("后续交换需要保持 HTTP/1.1 连接")
     # Keep the IP packet within a standard Ethernet MTU (1500 bytes).
     mtu_payload = (1440 if spec.ipv6 else 1460) - (12 if spec.tcp_timestamp else 0)
-    if (request or response) and not spec.window:
+    if any(request or response for request, response in exchanges) and not spec.window:
         raise ValueError("传输数据时 TCP Window 必须大于 0")
     chunk_size = min(spec.mss, mtu_payload, spec.window or 1)
     # Cumulative ACK after two full segments, or sooner for a small window.
     ack_every = 2 if spec.window >= 2 * chunk_size else 1
-    count = 6 + int(bool(request))
-    for message in (request, response):
-        segments = (len(message) + chunk_size - 1) // chunk_size
-        count += segments + max(0, segments - 1) // ack_every
+    count = 6
+    for request, response in exchanges:
+        count += int(bool(request))
+        for message in (request, response):
+            segments = (len(message) + chunk_size - 1) // chunk_size
+            count += segments + max(0, segments - 1) // ack_every
     if count > MAX_PACKETS:
         raise ValueError(f"包数量超过 {MAX_PACKETS}，请增大 MSS 或缩小载荷")
-    for reverse, message in ((False, request), (True, response)):
-        for index, offset in enumerate(range(0, len(message), chunk_size), 1):
-            end = offset + chunk_size
-            segment(reverse, "PA" if end >= len(message) else "A", message[offset:end])
-            if end < len(message) and index % ack_every == 0:
-                segment(not reverse, "A")
-        if not reverse and message:
-            segment(True, "A")
+    for request, response in exchanges:
+        for reverse, message in ((False, request), (True, response)):
+            for index, offset in enumerate(range(0, len(message), chunk_size), 1):
+                end = offset + chunk_size
+                segment(reverse, "PA" if end >= len(message) else "A", message[offset:end])
+                if end < len(message) and index % ack_every == 0:
+                    segment(not reverse, "A")
+            if not reverse and message:
+                segment(True, "A")
     # The client acknowledges the last segment while initiating closure.
     segment(False, "FA")
     segment(True, "FA")

@@ -16,6 +16,7 @@ from scapy.utils import rdpcap
 import pcap_validation
 from packet_engine import MAX_PAYLOAD, SessionSpec, build_packets, parse_host, write_pcap
 from pcap_validation import report_markdown, summarize_packets, validate_pcap
+from tshark_fields import FIELDS
 
 
 @pytest.fixture
@@ -284,7 +285,7 @@ def test_real_tshark_when_installed(path):
 
 def test_tshark_adapter_respects_unavailable_and_parses_output(path, monkeypatch):
     monkeypatch.setattr(pcap_validation, "_tshark_path", lambda: None)
-    encode(path, protocol="udp")
+    _, rows = encode(path, protocol="udp")
     report = validate_pcap(path, use_tshark=True)
     assert report["passed"] and not report["tshark"]["available"]
     monkeypatch.setattr(pcap_validation, "_tshark_path", lambda: "test-tshark")
@@ -294,7 +295,13 @@ def test_tshark_adapter_respects_unavailable_and_parses_output(path, monkeypatch
         if "--version" in args:
             return CompletedProcess(args, 0, "test version\n", "")
         assert args[1:4] == ["-n", "-r", str(path.resolve())]
-        return CompletedProcess(args, 0, "1\tUDP\n2\tUDP\n", "test warning")
+        output = []
+        for row in rows:
+            fields = {"frame.number": row["index"], "_ws.col.Protocol": "UDP", "ip.src": row["src"],
+                      "ip.dst": row["dst"], "udp.srcport": row["sport"], "udp.dstport": row["dport"],
+                      "ip.checksum.status": 1, "udp.checksum.status": 1}
+            output.append("\t".join(str(fields.get(f, "")) for f in FIELDS))
+        return CompletedProcess(args, 0, "\n".join(output), "test warning")
 
     monkeypatch.setattr(pcap_validation.subprocess, "run", run)
     result = validate_pcap(path, use_tshark=True)

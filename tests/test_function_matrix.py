@@ -69,6 +69,9 @@ def test_matrix_health_openapi_routes_and_frontend_contract(client):
     schema = response_json(client.get("/openapi.json"))
     paths = set(schema["paths"])
     required = {
+        "/api/ready", "/api/jobs", "/api/jobs/validate", "/api/jobs/{task_id}/cancel",
+        "/api/tasks/{task_id}/packets", "/api/tasks/{task_id}/packets/{index}",
+        "/api/projects/{project_id}/cleanup",
         "/api/health", "/api/projects", "/api/templates", "/api/preview", "/api/generate",
         "/api/validate", "/api/tasks", "/api/batches", "/api/batches/preview",
         "/api/batches/{task_id}/items/{index}", "/api/batches/{task_id}/items/{index}/pcap",

@@ -49,3 +49,12 @@ def test_running_project_cannot_be_deleted(tmp_path):
     assert not store.task_dir(task_id).exists()
     with pytest.raises(APIError):
         store.get_task(task_id)
+
+
+def test_readiness_reports_schema_and_writable_artifacts(tmp_path):
+    store = Store(tmp_path)
+    ready = store.readiness()
+    assert ready["ready"] is True
+    assert ready["database"] is True
+    assert ready["artifacts_writable"] is True
+    assert ready["schema_version"] == 2

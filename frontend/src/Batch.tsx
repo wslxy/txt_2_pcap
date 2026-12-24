@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, Download, ListChecks, Pause, Play, RotateCw, Square } from 'lucide-react'
-import { apiUrl, request, useTasks, useTemplates } from './api'
+import { apiUrl, request, useTasks, useTemplateSummaries } from './api'
 import { dateTime, type Packet, type Report, type Task } from './model'
 import Timeline from './Timeline'
 import { Downloads, Failure, ImportFile, Loading, Status, Tabs } from './ui'
@@ -31,6 +31,7 @@ interface Item {
   error: string
   packet_count: number
   file?: string
+  reused?: boolean
   status?: 'success' | 'failed' | 'skipped'
   checks?: Record<'passed' | 'warning' | 'failed' | 'skipped', number>
 }
@@ -126,6 +127,7 @@ function Items({ items, taskId }: { items: Item[]; taskId?: string }) {
                     <Status value={item.status || (item.error ? 'failed' : 'passed')} />
                   )}
                   {!!item.checks?.warning && <Status value="warning" />}
+                  {item.reused && <span className="muted"> · 已复用</span>}
                 </td>
                 <td>
                   {taskId && item.file && item.status === 'success' ? (
@@ -226,7 +228,7 @@ function BatchDetails({ id }: { id: string }) {
               !active && (
                 <button className="btn" disabled={action.isPending} onClick={() => action.mutate('retry')}>
                   <RotateCw />
-                  按原配置重试
+                  {task.error_code === 'INTERRUPTED' ? '从中断处重试' : '按原配置重试'}
                 </button>
               )
             )}
@@ -249,6 +251,9 @@ function BatchDetails({ id }: { id: string }) {
           </p>
           {paused && <p className="muted">已暂停分配新记录，正在处理的行会继续完成。</p>}
           {task.error_message && <div className="error">{task.error_message}</div>}
+          {task.error_code === 'INTERRUPTED' && (
+            <p className="muted">重试会复核已完成的文件，缺失或校验失败的记录会重新生成。</p>
+          )}
           <Downloads task={task} />
         </div>
       </section>
@@ -285,7 +290,7 @@ function BatchDetails({ id }: { id: string }) {
 function BatchForm({ projectId }: { projectId: string }) {
   const navigate = useNavigate()
   const cache = useQueryClient()
-  const templates = useTemplates(projectId)
+  const templates = useTemplateSummaries(projectId)
   const tasks = useTasks(projectId)
   const [mode, setMode] = useState<Mode>('CSV')
   const [sources, setSources] = useState(examples)

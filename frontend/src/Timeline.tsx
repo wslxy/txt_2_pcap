@@ -1,4 +1,6 @@
 import { useMemo, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { request } from './api'
 import {
   ArrowLeft,
   ArrowRight,
@@ -16,7 +18,7 @@ import {
 } from 'lucide-react'
 import { valueText, type Packet, type Report } from './model'
 import ReportView from './ReportView'
-import { Status, Tabs } from './ui'
+import { Failure, Loading, Status, Tabs } from './ui'
 
 const flags: Record<string, string> = {
   F: 'FIN',
@@ -71,8 +73,16 @@ const fieldHelp: Record<string, string> = {
   content_length: '声明的正文字节数',
   name: '查询域名',
   answer: '应答数据',
+  section: '节编号',
+  interface: '接口编号',
+  comment: '包注释',
+  more: '后续分片',
+  offset: '分片偏移量',
   function: '功能码',
   transaction: '事务标识',
+  message: '本方向消息序号',
+  stream_id: '消息起始包',
+  message_count: '本包涉及的消息数',
 }
 
 function LayersView({ packet }: { packet: Packet }) {
@@ -129,12 +139,13 @@ function HexView({ packet }: { packet: Packet }) {
 }
 
 interface Props {
+  taskId?: string
   packets: Packet[]
   report: Report
   edit?: (packet: Packet) => void
   showReport?: boolean
 }
-export default function Timeline({ packets, report, edit, showReport = false }: Props) {
+export default function Timeline({ taskId, packets, report, edit, showReport = false }: Props) {
   const [tab, setTab] = useState(showReport || !report.passed || !packets.length ? '验证结果' : '协议字段')
   const [selected, setSelected] = useState(
     () => packets.find((p) => p.protocol === 'HTTP')?.index ?? packets[0]?.index,
@@ -157,6 +168,14 @@ export default function Timeline({ packets, report, edit, showReport = false }: 
   const currentPage = Math.min(Math.max(0, Math.ceil(matches.length / 100) - 1), page)
   const rows = matches.slice(currentPage * 100, currentPage * 100 + 100)
   const selectedPacket = rows.find((p) => p.index === selected) || rows[0]
+  const index = selectedPacket?.index
+  const detail = useQuery({
+    queryKey: ['packet', taskId, index],
+    enabled: !!taskId && !!index && tab !== '验证结果',
+    queryFn: ({ signal }) => request<Packet>('/tasks/' + taskId + '/packets/' + index, { signal }),
+    gcTime: 30000,
+  })
+  const packet = taskId ? detail.data : selectedPacket
   function select(index: number) {
     setQuery('')
     setPage(Math.max(0, Math.floor(packets.findIndex((p) => p.index === index) / 100)))
@@ -228,38 +247,40 @@ export default function Timeline({ packets, report, edit, showReport = false }: 
           )}
           <div className="timeline-table table-wrap">
             <table>
+              <caption className="sr-only">{packets.length} 个数据包的协议时间线</caption>
               <thead>
                 <tr>
-                  <th>#</th>
-                  <th>
+                  <th scope="col">#</th>
+                  <th scope="col">
                     相对时间<span className="long-unit">（秒）</span>
                     <span className="short-unit"> / s</span>
                   </th>
-                  <th>方向</th>
-                  <th>协议</th>
-                  <th>Flags</th>
-                  <th>
+                  <th scope="col">方向</th>
+                  <th scope="col">协议</th>
+                  <th scope="col">Flags</th>
+                  <th scope="col">
                     长度<span className="long-unit">（字节）</span>
                     <span className="short-unit"> / B</span>
                   </th>
                   {(wide || expanded) && (
                     <>
-                      <th>Unix 时间（秒）</th>
-                      <th>源地址</th>
-                      <th>目标地址</th>
-                      <th>Seq</th>
-                      <th>Ack</th>
-                      <th>载荷</th>
-                      <th>验证</th>
+                      <th scope="col">Unix 时间（秒）</th>
+                      <th scope="col">源地址</th>
+                      <th scope="col">目标地址</th>
+                      <th scope="col">Seq</th>
+                      <th scope="col">Ack</th>
+                      <th scope="col">载荷</th>
+                      <th scope="col">验证</th>
                     </>
                   )}
                 </tr>
               </thead>
               <tbody>
-                {rows.map((p) => (
+                {rows.map((p, position) => (
                   <tr
                     key={p.index}
                     className={p.index === selectedPacket?.index ? 'selected' : ''}
+                    aria-selected={p.index === selectedPacket?.index}
                     onClick={() => setSelected(p.index)}
                   >
                     <td>
@@ -267,6 +288,17 @@ export default function Timeline({ packets, report, edit, showReport = false }: 
                         type="button"
                         aria-label={'选择第 ' + p.index + ' 个包'}
                         aria-pressed={p.index === selectedPacket?.index}
+                        onKeyDown={(event) => {
+                          if (!['ArrowUp', 'ArrowDown'].includes(event.key)) return
+                          event.preventDefault()
+                          const delta = event.key === 'ArrowUp' ? -1 : 1
+                          const next = rows[position + delta]
+                          if (!next) return
+                          setSelected(next.index)
+                          const tr = event.currentTarget.closest('tr')
+                          const neighbor = delta > 0 ? tr?.nextElementSibling : tr?.previousElementSibling
+                          neighbor?.querySelector('button')?.focus()
+                        }}
                         onClick={() => setSelected(p.index)}
                       >
                         #{p.index}
@@ -346,15 +378,17 @@ export default function Timeline({ packets, report, edit, showReport = false }: 
             value={tab}
             change={setTab}
           />
-          {selectedPacket && edit && (
-            <button type="button" className="btn small" onClick={() => edit(selectedPacket)}>
+          {selectedPacket && packet && edit && (
+            <button type="button" className="btn small" onClick={() => edit(packet)}>
               <Pencil />
               编辑 #{selectedPacket.index}
             </button>
           )}
         </div>
-        {selectedPacket && tab === '协议字段' && <LayersView packet={selectedPacket} />}
-        {selectedPacket && tab === 'HEX / ASCII' && <HexView packet={selectedPacket} />}
+        {taskId && tab !== '验证结果' && detail.isFetching && !packet && <Loading />}
+        {taskId && tab !== '验证结果' && <Failure error={detail.error} retry={detail.refetch} />}
+        {packet && tab === '协议字段' && <LayersView packet={packet} />}
+        {packet && tab === 'HEX / ASCII' && <HexView packet={packet} />}
         {tab === '验证结果' && <ReportView report={report} packets={packets} select={select} />}
       </section>
     </div>

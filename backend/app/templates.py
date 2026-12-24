@@ -19,7 +19,7 @@ def _parameters(protocol: str) -> list[str]:
     if protocol not in {"icmp", "arp"}:
         fields.extend(["client_port", "server_port"])
     fields.extend({
-        "http": ["method", "url", "host", "request_headers", "request_body", "response_status", "response_body"],
+        "http": ["method", "url", "host", "request_headers", "request_body", "response_status", "response_body", "exchanges"],
         "tcp": ["tcp_mode", "window", "mss"],
         "dns": ["dns_name", "dns_answer"],
         "udp": ["request_body", "response_body", "reply"],

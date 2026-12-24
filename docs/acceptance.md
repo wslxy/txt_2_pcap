@@ -1,8 +1,26 @@
-# Txt2Pcap Studio 1.0 本地验收记录
+# Txt2Pcap Studio 本地验收记录
+
+## 1.1.0 本轮结果
+
+基于 main 的 20aa2b6，在 Windows x64 上使用 Python 3.13.17、Scapy 2.8.0、TShark 4.6.10、Node.js 24.22.3 和 Playwright 1.64.1 验收。复现命令及远程矩阵见 [持续集成与打包](ci.md)。
+
+| 检查 | 实测结果 |
+|---|---|
+| 全仓 pytest | 140 项通过，失败、错误、跳过均为 0。含 19 项[可靠性测试](../backend/tests/test_reliability.py)和 13 项[报文回归](../tests/test_wire_regression.py) |
+| 真实 TShark 字段对照 | 16 个内置模板覆盖 31 组 IPv4 和 IPv6 样例，带 VLAN 73，ARP 仅用 IPv4。共 208 帧，1953 次字段比较无差异。另有模拟差异用例检查错误定位 |
+| 新增报文范围 | Ethernet PCAPNG 读取与经典格式转换、分片缺失与冲突、多轮 HTTP/1.1、分块尾部、模板预期字段与编码检测 |
+| 任务与存储 | 数据库备份和回滚、锁竞争、磁盘不足、后台取消、任务失败隔离、中断后重试、清理确认、包分页与原始下载 |
+| CLI 兼容 | examples/http.csv 使用 --seed 42 --start-time 1700000000 --strict-encoding，生成 18 帧。SHA-256 为 `6c5e2abbc206804bc13e854c4bdd113585b11326add94afd5af182c6b984fdaa` |
+| 前端与 [Chromium 回归](../frontend/e2e/studio.spec.ts) | 类型检查和生产构建通过，7 条浏览器用例通过。覆盖新手指导、受限存储、移动导航、路由恢复、模板及专家编辑、下载再上传、多轮会话、矩阵批量、项目 ZIP 往返与清理确认 |
+| 本机启动与预览 | 从数据库版本 1 升级至 2，已生成旧库备份。就绪检查通过。1536×1024 与 390×844 视口下检查新手指导、首页、手动构造。两轮 HTTP 的 12 帧预览分别通过 613 项检查，无警告、失败、跳过或页面控制台错误 |
+
+测试使用本机构造的抓包和隔离的项目数据。移动视口由 Chromium 模拟。上述结果不覆盖其他浏览器、真机、生产流量或长时间高并发运行。协议未覆盖范围以报告中的 scope_warnings 为准。以下为 1.0 历史记录，旧版协议限制保留供对照。
+
+## 1.0 历史验收
 
 2026-12-23 至 2026-12-24，在 Windows x64 本机完成。Git 基线为 57e4803，验收对象包含工作区中的 CLI 改造、服务端、前端与测试。临时服务使用独立 SQLite 目录和回环端口。日常运行入口使用 127.0.0.1 的 8000 端口。
 
-## 环境与复验命令
+### 环境与复验命令
 
 Python 3.13.17、Scapy 2.8.0、Pydantic 2.14.4、FastAPI 0.168.4、Uvicorn 0.58.0、Starlette 1.11.2、pytest 9.2.0、httpx2 2.18.1、Node.js 24.22.3、npm 11.19.1、Vite 8.4.5、TShark 4.6.10。前端依赖从 package-lock.json 安装。程序使用标准库 SQLite 和进程内线程池，浏览器使用 React、TypeScript、React Router 和 TanStack Query。
 
@@ -10,16 +28,16 @@ Python 3.13.17、Scapy 2.8.0、Pydantic 2.14.4、FastAPI 0.168.4、Uvicorn 0.58.
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pip check
+npm --prefix frontend ci
 .\.venv\Scripts\python.exe -m pytest -q --tb=short
 .\.venv\Scripts\python.exe -m compileall -q backend/app backend/batches.py packet_engine.py pcap_validation.py txt_2_pcap.py
-npm --prefix frontend ci
 npm --prefix frontend run typecheck
 npm --prefix frontend run build
 .\.venv\Scripts\python.exe txt_2_pcap.py examples/http.csv output.pcap --start-time 1700000000 --seed 42
 git diff --check
 ~~~
 
-## 自动化回归
+### 自动化回归
 
 全新虚拟环境中共通过 107 项，失败、错误、跳过均为 0。用例中包含对可选 TShark 的实机调用，缺少工具时仅该实机用例会跳过。依赖检查、Python 编译、TypeScript 类型检查、Vite 生产构建和 Git 空白检查通过。Windows Git 提示检出时会转换 LF 和 CRLF。
 
@@ -36,7 +54,7 @@ git diff --check
 
 早期 7 项原有测试通过。共享引擎和后端首轮合并回归通过 56 项。前端接入时为 63 项，批量和协议补充后为 82 项。产品级功能矩阵追加 25 项，当前整仓回归为 107 passed。初次合并测试的 Windows 临时目录创建失败已修复，默认 pytest 每次分配独立临时目录，功能矩阵额外使用仓库内 .test-tmp/matrix-* 并在测试结束清理。开发依赖改用当前 Starlette 支持的 httpx2。初期前端尚在建立，首轮完整类型检查与构建在界面接入时执行，后续多轮均重新构建并重测 CLI。
 
-## 功能矩阵回归说明
+### 功能矩阵回归说明
 
 tests/test_function_matrix.py 是面向产品入口的快速回归层。它不会替代协议细节测试，而是沿用户路径验证路由、状态和制品是否仍然连通。
 
@@ -52,7 +70,7 @@ tests/test_function_matrix.py 是面向产品入口的快速回归层。它不�
 
 该测试层只使用 FastAPI TestClient 和仓库内临时目录，不依赖真实监听端口、外部 URL、用户数据目录或系统网络状态。浏览器流程仍使用独立 Playwright 验收记录复核。
 
-## 真实报文核验
+### 真实报文核验
 
 1. CLI 示例输出 1577 字节、两条会话、18 帧，时间从 1700000000.000000 到 1700000001.700000。Scapy 检查 8080 和 80 端口、两组目标 IP 与中文正文。校验器通过 494 次，警告和失败均为 0，CLI 默认未启用外部工具，记 1 项未检查。另用 TShark 命令读取，识别到 GET、200、POST、201。重复运行的 PCAP SHA-256 为 6C5E2ABBC206804BC13E854C4BDD113585B11326ADD94AFD5AF182C6B984FDAA。
 2. 16 个模板逐一通过真实 HTTP 接口生成。分别使用 IPv4 与 IPv6，ARP 只用 IPv4，均带 VLAN 73、优先级 3、种子 616 和起始时间 1700000000。31 组均从下载链接取回，Scapy 检查 208 帧的链路类型、IP 版本、VLAN、帧数。生成报告累计通过 8833 次，警告、失败、未检查均为 0。每组 TShark 退出码均为 0，读包数与配置和回读结果一致。协议列包括 HTTP、HTTP/JSON、TCP、UDP、DNS、ICMP、ICMPv6、ARP、MQTT、Modbus/TCP。
@@ -65,7 +83,7 @@ tests/test_function_matrix.py 是面向产品入口的快速回归层。它不�
 tshark -n -r enhanced.pcap -o tcp.check_checksum:TRUE -o ip.check_checksum:TRUE -T fields -e frame.number -e ip.checksum.status -e tcp.checksum.status -e http.request.method -e http.response.code -e http.content_length
 ~~~
 
-## 浏览器验收
+### 浏览器验收
 
 独立开发服务通过 npm run dev 在本机 18173 临时端口启动，首页及 /api/health 代理均返回 200。生产构建由 FastAPI 同源托管。8000 端口的工作台和 /docs 返回 200，/openapi.json 列出 23 个 API 路径。测试服务已关闭。
 
@@ -83,6 +101,6 @@ tshark -n -r enhanced.pcap -o tcp.check_checksum:TRUE -o ip.check_checksum:TRUE 
 
 对照工作台和构造器设计图复核了首屏导航顺序、页名与主操作、统计栏、快捷入口、表格列、双栏编辑和包高亮。已调整桌面字号、手机任务布局、时间线表头和截断帧定位。首屏导航与操作名称符合设计，批量入口文案明确列出了三种格式，数据和包长使用实测值，增加了 IP 版本快捷填写及载荷摘要。
 
-## 范围
+### 范围
 
 本次覆盖本机单进程和 Chromium，移动尺寸通过浏览器视口模拟。PCAP 为经典 Ethernet 格式，HTTP 按每个 TCP 连接一次请求响应处理。超出支持范围的分片、扩展头和复杂长连接需要结合完整抓包复核。其他浏览器、操作系统、真实移动设备及长期高负载运行仍待专项验证。

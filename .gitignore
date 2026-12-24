@@ -3,5 +3,8 @@ __pycache__/
 .pytest_cache/
 .test-tmp/
 *.pcap
+*.pcapng
 .venv/
 .ruff_cache/
+/release/studio-*.zip
+/release/studio-*.sha256

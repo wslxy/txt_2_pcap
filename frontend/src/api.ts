@@ -19,10 +19,15 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   if (typeof init.body === 'string' && !headers.has('Content-Type'))
     headers.set('Content-Type', 'application/json')
   let response: Response
+  const timeout = AbortSignal.timeout(
+    init.body instanceof FormData || path.includes('/batches') ? 120000 : 45000,
+  )
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout
   try {
-    response = await fetch(apiUrl(path), { ...init, headers })
+    response = await fetch(apiUrl(path), { ...init, headers, signal })
   } catch (error) {
     if (init.signal?.aborted) throw error
+    if (timeout.aborted) throw new ApiError('请求超时，请在任务中心核对处理状态。', 'TIMEOUT')
     throw new ApiError('无法连接本地服务，请确认后端已启动。', 'OFFLINE')
   }
   if (response.status === 204) return undefined as T
@@ -56,6 +61,26 @@ export function useHealth() {
 
 export function useProjects() {
   return useQuery({ queryKey: ['projects'], queryFn: () => request<Project[]>('/projects') })
+}
+
+export function useReadiness() {
+  return useQuery({
+    queryKey: ['ready'],
+    queryFn: ({ signal }) => request<{ ready: boolean; pending_deletions: number }>('/ready', { signal }),
+    refetchInterval: 30000,
+    retry: false,
+  })
+}
+
+export function useTemplateSummaries(projectId: string) {
+  return useQuery({
+    queryKey: ['templates', projectId, 'compact'],
+    queryFn: ({ signal }) =>
+      request<Omit<Template, 'scenario'>[]>(
+        '/templates?compact=true&project_id=' + encodeURIComponent(projectId),
+        { signal },
+      ),
+  })
 }
 
 export function useTemplates(projectId: string) {

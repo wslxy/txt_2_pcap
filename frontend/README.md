@@ -12,6 +12,14 @@
 
 生产构建写入 frontend/dist，FastAPI 可在同一端口托管构建后的页面。打开根路径进入工作台，通过项目选择器切换任务和模板范围。
 
+## 自动化回归
+
+在仓库根目录安装 Python 开发依赖后，从 frontend 目录执行以下命令。Playwright 优先使用根目录 .venv，其次使用 PATH 中的 python。测试服务监听 127.0.0.1:18179，使用独立测试数据目录。完整流程见 [CI 与打包](../docs/ci.md)。
+
+    npm run build
+    npx playwright install chromium
+    npm run test:e2e
+
 ## 浏览器验收
 
 1. 新建项目，选择 HTTP GET 成功访问模板，更改两端地址和响应内容。

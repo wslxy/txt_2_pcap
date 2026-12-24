@@ -15,9 +15,10 @@ import {
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react'
-import { apiUrl, useProjects, useTasks, useTemplates } from './api'
+import { apiUrl, request, useProjects, useTasks, useTemplateSummaries } from './api'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { dateTime, kindNames, statusNames, type Task } from './model'
-import { Failure, Loading, Status, Tabs } from './ui'
+import { Failure, Loading, Modal, Status, Tabs } from './ui'
 
 const actions = [
   ['/builder', SlidersHorizontal, '手动构造', '按协议字段逐步构造报文，生成自定义 PCAP'],
@@ -90,7 +91,93 @@ function TaskRows({ tasks }: { tasks: Task[] }) {
   )
 }
 
+interface CleanupResult {
+  task_ids: string[]
+  count: number
+  bytes: number
+  deleted: boolean
+}
+
+function Cleanup({ projectId, close }: { projectId: string; close: () => void }) {
+  const [days, setDays] = useState('30')
+  const cache = useQueryClient()
+  const cleanup = useMutation({
+    mutationFn: (ids?: string[]) =>
+      request<CleanupResult>('/projects/' + encodeURIComponent(projectId) + '/cleanup', {
+        method: 'POST',
+        body: JSON.stringify({ days: Number(days), confirmed_ids: ids }),
+      }),
+    onSuccess: (result) => {
+      if (result.deleted) {
+        for (const id of result.task_ids) {
+          for (const key of ['batch', 'task', 'packet']) cache.removeQueries({ queryKey: [key, id] })
+        }
+        cache.invalidateQueries({ queryKey: ['tasks', projectId] })
+      }
+    },
+  })
+  const result = cleanup.data
+  return (
+    <Modal
+      title="清理历史任务"
+      close={() => {
+        if (!cleanup.isPending) close()
+      }}
+    >
+      <div className="stack">
+        <p>清理当前项目中已结束的任务及其文件。运行中和下载中的任务会保留。</p>
+        <label className="field">
+          保留最近几天的记录
+          <input
+            type="number"
+            min={0}
+            max={36500}
+            value={days}
+            disabled={cleanup.isPending}
+            onChange={(e) => {
+              setDays(e.target.value)
+              cleanup.reset()
+            }}
+          />
+          <small>填 0 可预览全部已结束的任务。</small>
+        </label>
+        <Failure error={cleanup.error} />
+        {result && (
+          <p role="status">
+            {result.deleted ? '已清理' : '将永久删除'} {result.count} 个任务，文件共{' '}
+            {result.bytes.toLocaleString()} 字节。
+          </p>
+        )}
+        <div className="row end">
+          <button className="btn" disabled={cleanup.isPending} onClick={close}>
+            关闭
+          </button>
+          {!result && (
+            <button
+              className="btn primary"
+              disabled={cleanup.isPending || !days}
+              onClick={() => cleanup.mutate(undefined)}
+            >
+              预览清理
+            </button>
+          )}
+          {!!result?.count && !result.deleted && (
+            <button
+              className="btn danger"
+              disabled={cleanup.isPending}
+              onClick={() => cleanup.mutate(result.task_ids)}
+            >
+              确认永久删除
+            </button>
+          )}
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
 export function TaskList({ projectId, compact = false }: { projectId: string; compact?: boolean }) {
+  const [cleaning, setCleaning] = useState(false)
   const tasks = useTasks(projectId)
   const [tab, setTab] = useState('全部')
   const [query, setQuery] = useState('')
@@ -179,19 +266,31 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
     <div className="page">
       <header className="page-header">
         <h1>任务中心</h1>
-        <button type="button" className="btn" disabled={tasks.isFetching} onClick={() => tasks.refetch()}>
-          <RefreshCw />
-          刷新
-        </button>
+        <div className="row">
+          <button className="btn" onClick={() => setCleaning(true)}>
+            清理历史
+          </button>
+          <button type="button" className="btn" disabled={tasks.isFetching} onClick={() => tasks.refetch()}>
+            <RefreshCw />
+            刷新
+          </button>
+        </div>
       </header>
       {panel}
+      {cleaning && <Cleanup projectId={projectId} close={() => setCleaning(false)} />}
     </div>
   )
 }
 
-export function Dashboard({ projectId, onOpenOnboarding }: { projectId: string; onOpenOnboarding?: () => void }) {
+export function Dashboard({
+  projectId,
+  onOpenOnboarding,
+}: {
+  projectId: string
+  onOpenOnboarding?: () => void
+}) {
   const projects = useProjects()
-  const templates = useTemplates(projectId)
+  const templates = useTemplateSummaries(projectId)
   const tasks = useTasks(projectId)
   const stats = [
     ['项目', projects.data?.length, Folder],
@@ -204,8 +303,14 @@ export function Dashboard({ projectId, onOpenOnboarding }: { projectId: string; 
       <header className="page-header">
         <h1>工作台</h1>
         <div className="row">
-          {onOpenOnboarding && <button type="button" className="btn" onClick={onOpenOnboarding}><Layers /> 新手指导</button>}
-          <Link className="btn primary" to="/builder"><Plus /> 新建会话</Link>
+          {onOpenOnboarding && (
+            <button id="open-guide" type="button" className="btn" onClick={onOpenOnboarding}>
+              <Layers /> 新手指导
+            </button>
+          )}
+          <Link className="btn primary" to="/builder">
+            <Plus /> 新建会话
+          </Link>
         </div>
       </header>
       <div className="panel metrics">
@@ -218,6 +323,20 @@ export function Dashboard({ projectId, onOpenOnboarding }: { projectId: string; 
             </div>
           </div>
         ))}
+        {tasks.data?.some((t) => t.status !== 'failed' && t.status !== 'success') && (
+          <footer className="task-breakdown row">
+            {(['running', 'queued', 'paused', 'partial', 'cancelling', 'cancelled'] as const).map(
+              (status) => {
+                const count = tasks.data.filter((t) => t.status === status).length
+                return count ? (
+                  <span key={status}>
+                    {statusNames[status]} <b>{count}</b>
+                  </span>
+                ) : null
+              },
+            )}
+          </footer>
+        )}
       </div>
       {(projects.isError || templates.isError) && (
         <Failure

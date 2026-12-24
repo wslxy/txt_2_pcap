@@ -84,7 +84,7 @@ def generate_tcp_stream(
     return build_packets(spec, rng=rng)
 
 
-def detect_encoding(path: str | Path) -> str:
+def detect_encoding(path: str | Path, *, strict: bool = False) -> str:
     """Validate complete text, including a possible multibyte character at a chunk boundary."""
     for encoding in ("utf-8-sig", "gb18030"):
         try:
@@ -94,14 +94,21 @@ def detect_encoding(path: str | Path) -> str:
             return encoding
         except UnicodeDecodeError:
             continue
+    if strict:
+        raise ValueError("CSV is not valid UTF-8 or GB18030. Specify --encoding explicitly")
     return "latin-1"
 
 
-def _records(path: str | Path, encoding: str | None) -> Iterator[tuple[int, list[str]]]:
-    with open(path, "r", encoding=encoding or detect_encoding(path), newline="") as handle:
+def _records(path: str | Path, encoding: str) -> Iterator[tuple[int, int, list[str]]]:
+    with open(path, "r", encoding=encoding, newline="") as handle:
         reader = csv.reader(handle, strict=True)
         next(reader, None)
-        yield from enumerate(reader, start=2)
+        for number in range(2, sys.maxsize):
+            line = reader.line_num + 1
+            row = next(reader, None)
+            if row is None:
+                return
+            yield number, line, row
 
 
 def _write_verified(staged: Path, packets: list) -> None:
@@ -119,7 +126,7 @@ def csv_to_pcap(
     input_csv: str | Path, output_pcap: str | Path, *,
     config: NetworkConfig | None = None, seed: int | None = None,
     start_time: float | None = None, encoding: str | None = None,
-    skip_errors: bool = False,
+    skip_errors: bool = False, strict_encoding: bool = False,
 ) -> int:
     """Convert the original four columns in order and return the number of sessions."""
     config = config or NetworkConfig()
@@ -132,7 +139,11 @@ def csv_to_pcap(
         raise ValueError("start_time must be in the PCAP timestamp range")
     packets = []
     row_count = 0
-    for line_number, row in _records(input_csv, encoding):
+    if not encoding or encoding.lower() == "auto":
+        encoding = detect_encoding(input_csv, strict=strict_encoding)
+        if encoding == "latin-1":
+            print("warning: using Latin-1 fallback. Verify CSV encoding or use --strict-encoding", file=sys.stderr)
+    for number, physical_line, row in _records(input_csv, encoding):
         try:
             if len(row) < 4:
                 raise ValueError(f"expected at least 4 columns, got {len(row)}")
@@ -144,7 +155,7 @@ def csv_to_pcap(
                 with tempfile.TemporaryDirectory() as work:
                     _write_verified(Path(work) / "row.pcap", stream)
         except ValueError as exc:
-            message = f"CSV line {line_number}: {exc}"
+            message = f"CSV line {number} (physical line {physical_line}): {exc}"
             if not skip_errors:
                 raise ValueError(message) from exc
             print(f"warning: {message}", file=sys.stderr)
@@ -178,6 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--default-port", type=int, default=80)
     parser.add_argument("--ttl", type=int, default=64)
     parser.add_argument("--encoding", help="CSV encoding (auto-detected by default)")
+    parser.add_argument("--strict-encoding", action="store_true", help="reject automatic Latin-1 fallback")
     parser.add_argument("--skip-errors", action="store_true", help="warn and skip invalid CSV records")
     return parser
 
@@ -193,6 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         count = csv_to_pcap(
             args.input_csv, args.output_pcap, config=config, seed=args.seed,
             start_time=args.start_time, encoding=args.encoding, skip_errors=args.skip_errors,
+            strict_encoding=args.strict_encoding,
         )
     except (OSError, ValueError, LookupError, csv.Error) as exc:
         parser.error(str(exc))

@@ -43,6 +43,28 @@ export default function ReportView({ report, packets, select }: Props) {
       <p className="muted">
         通过的检查按规则展示首个样本。{packets.length > 0 && '点击带下划线的包号可查看对应字段。'}
       </p>
+      {report.wire_status && report.semantic_status && (
+        <div className="row">
+          <strong>{report.format?.toUpperCase()}</strong>
+          <span>报文结构 {statusNames[report.wire_status]}</span>
+          <span>
+            协议语义 {report.semantic_status === 'partial' ? '部分检查' : statusNames[report.semantic_status]}
+          </span>
+        </div>
+      )}
+      {!!report.scope_warnings?.length && (
+        <div className="scope-note" role="status">
+          {report.scope_warnings.map((note) => (
+            <p key={note}>{note}</p>
+          ))}
+        </div>
+      )}
+      {!!report.external_mismatches?.length && (
+        <div className="error" role="alert">
+          TShark 字段差异 {Number(report.tshark.mismatch_count ?? report.external_mismatches.length)}{' '}
+          项，请查看失败的检查项。
+        </div>
+      )}
       <div className="report-checks">
         {checks.slice(0, limit).map((row, i) => (
           <article className="report-check" key={row.field + '-' + i}>

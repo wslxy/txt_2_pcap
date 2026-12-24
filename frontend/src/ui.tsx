@@ -153,6 +153,7 @@ export function ImportFile({
 
 const fileLabels: Record<string, string> = {
   pcap: 'PCAP',
+  classic: '转换为 PCAP',
   config: '配置 JSON',
   report: '报告 JSON',
   markdown: '报告 Markdown',
@@ -172,7 +173,7 @@ export function Downloads({ task }: { task: Task }) {
               download
             >
               <Download />
-              {label}
+              {key === 'pcap' && task.filename?.endsWith('.pcapng') ? 'PCAPNG 原件' : label}
             </a>
           ),
       )}

@@ -28,6 +28,16 @@ export interface PacketSpec {
   payload_hex?: string
 }
 
+export type HttpExchange = Pick<
+  Scenario,
+  | 'method'
+  | 'url'
+  | 'request_headers'
+  | 'request_body'
+  | 'response_status'
+  | 'response_headers'
+  | 'response_body'
+>
 export interface Scenario {
   protocol: Protocol
   client_ip: string
@@ -57,6 +67,7 @@ export interface Scenario {
   response_body: string
   response_status: number
   auto_content_length: boolean
+  exchanges: HttpExchange[]
   icmp_type: number | null
   icmp_code: number
   reply: boolean
@@ -98,6 +109,7 @@ export const defaults: Scenario = {
   response_body: 'hello',
   response_status: 200,
   auto_content_length: true,
+  exchanges: [],
   icmp_type: null,
   icmp_code: 0,
   reply: true,
@@ -175,12 +187,17 @@ export interface Tshark {
   [key: string]: unknown
 }
 export interface Report {
+  format?: 'pcap' | 'pcapng'
+  wire_status?: 'passed' | 'failed'
+  semantic_status?: 'passed' | 'failed' | 'partial'
   status: CheckState
   passed: boolean
   counts: Record<CheckState, number>
   packet_count: number
   checks: Check[]
   tshark: Tshark
+  scope_warnings?: string[]
+  external_mismatches?: Array<{ packet: number; field: string; expected: unknown; actual: unknown }>
 }
 export interface Preview {
   scenario: Scenario
@@ -223,6 +240,8 @@ export interface Task {
   scapy_version: string
 }
 export interface TaskDetail extends Task {
+  stage?: string
+  compact?: boolean
   input_snapshot: Partial<Scenario>
   logs: { time: string; message: string }[]
   report: Report | null

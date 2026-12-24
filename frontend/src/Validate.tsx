@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useCaptureJob } from './useCaptureJob'
 import { ArrowRight, FileUp, ShieldCheck } from 'lucide-react'
 import { upload } from './api'
 import type { TaskDetail } from './model'
@@ -13,15 +13,12 @@ export default function Validate({ projectId }: { projectId: string }) {
   const [error, setError] = useState('')
   const [tshark, setTshark] = useState(false)
   const [dragging, setDragging] = useState(false)
-  const client = useQueryClient()
-  const validate = useMutation({
-    mutationFn: (file: File) =>
-      upload<TaskDetail>('/validate?project_id=' + encodeURIComponent(projectId) + '&tshark=' + tshark, file),
-    onSuccess: (task) => {
-      client.setQueryData(['task', task.id], task)
-      client.invalidateQueries({ queryKey: ['tasks', projectId] })
-    },
-  })
+  const validate = useCaptureJob((file: File) =>
+    upload<TaskDetail>(
+      '/jobs/validate?project_id=' + encodeURIComponent(projectId) + '&tshark=' + tshark,
+      file,
+    ),
+  )
   function select(file: File | undefined) {
     if (!file || validate.isPending) return
     validate.reset()
@@ -60,14 +57,14 @@ export default function Validate({ projectId }: { projectId: string }) {
           <span className="muted">
             {file
               ? file.size.toLocaleString() + ' 字节 · 点击重新选择'
-              : '经典 PCAP · Ethernet · 最大 16 MiB，最多 5,000 个包'}
+              : 'PCAP 或 PCAPNG · Ethernet · 最大 16 MiB，最多 5,000 个包'}
           </span>
         </button>
         <input
           hidden
           ref={input}
           type="file"
-          accept=".pcap,.cap"
+          accept=".pcap,.cap,.pcapng"
           onChange={(e) => {
             select(e.target.files?.[0])
             e.target.value = ''
@@ -92,7 +89,12 @@ export default function Validate({ projectId }: { projectId: string }) {
             {validate.isPending ? '验证中…' : '开始验证'}
           </button>
         </div>
-        <Failure error={error || validate.error} />
+        {validate.cancel && (
+          <button className="btn danger" onClick={validate.cancel}>
+            取消验证
+          </button>
+        )}
+        <Failure error={error || validate.error} retry={validate.retry} />
       </section>
       {task && (
         <>
@@ -106,7 +108,16 @@ export default function Validate({ projectId }: { projectId: string }) {
             </div>
             <Downloads task={task} />
           </div>
-          {task.report && <Timeline key={task.id} packets={task.packets} report={task.report} showReport />}
+          {task.error_message && !task.report && <Failure error={task.error_message} />}
+          {task.report && (
+            <Timeline
+              key={task.id}
+              taskId={task.compact ? task.id : undefined}
+              packets={task.packets}
+              report={task.report}
+              showReport
+            />
+          )}
         </>
       )}
     </div>

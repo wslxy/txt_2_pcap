@@ -51,16 +51,22 @@ assert len(packets) == task["packet_count"] == 9
 | 方法 | 路径 | 请求与结果 |
 |---|---|---|
 | GET | /health | 返回 status、version 与 tshark 的可用性、版本和原因 |
+| GET | /ready | 检查数据库写事务、schema_version、制品写权限、可用空间和两类队列。任一必要条件不满足返回 503，frontend_built 只表示页面是否已构建 |
 | GET、POST | /projects | 列出项目或新建项目，名称必填，可带 description、tags、defaults |
 | GET、PUT、DELETE | /projects/{id} | 查询、更新或删除项目，更新需给出 name。默认项目 default 可编辑，保留为初始入口。活动项目需先完成或取消任务再删除 |
+| POST | /projects/{id}/cleanup | 先仅传 days 预览历史，再附上原样返回的任务 ID 列表 confirmed_ids 执行永久清理 |
 | POST | /projects/{id}/copy | 复制项目配置、标签和用户模板。副本从空任务历史开始 |
 | GET | /projects/{id}/export | 下载 ZIP。包含 project.json、templates、scenarios、batch_jobs、validation_reports、artifacts |
 | POST | /projects/import | multipart 字段 file 上传项目 ZIP。创建新项目、新模板与新任务 ID，重建下载地址并重新校验 PCAP |
-| GET、POST | /templates | 查询时使用 project_id。创建时提交 name、scenario，可选 project_id、category、description、difficulty、lesson |
+| GET、POST | /templates | 查询时使用 project_id，compact=true 可省略 scenario。创建时提交 name、scenario，可选 project_id、category、description、difficulty、lesson |
 | GET、PUT、DELETE | /templates/{id} | 查询时带 project_id。更新时提交完整模板编辑字段，版本号递增。内置模板可先复制 |
 | POST | /templates/{id}/copy | 指定 project_id，在项目内生成用户模板 |
 | GET | /templates/{id}/export | 以 project_id 选择项目，下载 JSON 模板 |
 | POST | /templates/import | 以 project_id 选择项目，multipart 字段 file 上传 JSON 模板 |
+
+就绪响应包含 `database`、`artifacts_writable`、`free_bytes`、`reserve_bytes`、`pending_deletions`、`queue` 和 `jobs`。默认磁盘预留 32 MiB，可用 `TXT2PCAP_RESERVE_MIB` 设置。`pending_deletions` 表示尚未清理完成的任务目录数。启动时会重试删除。升级旧数据库前自动创建并检查备份，数据库版本为 2。
+
+清理示例为 `POST /projects/default/cleanup`，请求体 `{"days":30}`。返回 `count`、`bytes`、`task_ids` 和 `deleted:false`。确认时把返回的完整列表放入同一路径的 `confirmed_ids`，保留原 `days`。运行中、正在下载和未到期的任务不会进入预览。列表变化时返回 409 与 `CLEANUP_CHANGED`，需重新预览。确认会永久移除任务记录、日志与制品，0 天包含所有符合条件的终态任务。
 
 未指定项目时，模板和生成使用 `default`。项目默认配置 `defaults` 为会话字段的子集。内置模板 ID 为 http-get、http-post、http-login、http-401、http-403、http-404、http-500、http-download、tcp-handshake、tcp-rst、udp、dns、icmp、arp、mqtt、modbus。每个模板包含 parameters、scenario、rule、expected_packets、expected_protocol、expected_result、lesson 和 version。预期包数对应模板原始配置，改变 MSS 或正文长度后可能重新分段。
 
@@ -70,10 +76,20 @@ assert len(packets) == task["packet_count"] == 9
 |---|---|---|
 | POST | /preview | 接收与生成相同的 JSON，写入临时 PCAP 后重读，返回实际会话配置 scenario、packets、packet_count、report。预览结束自动清除临时文件 |
 | POST | /generate | 接收 name、project_id、template_id、scenario、tshark。同步返回完整任务。要复现预览，请传回预览响应中的 scenario |
-| POST | /validate | multipart 字段 file 上传经典 Ethernet PCAP。可选查询参数 project_id、tshark，返回含包时间线和报告的完整任务 |
+| POST | /validate | multipart 字段 file 上传 Ethernet PCAP 或 PCAPNG。可选查询参数 project_id、tshark，返回含包时间线和报告的完整任务 |
+| POST | /jobs | 与 /generate 请求相同。HTTP 202 返回任务，后台生成、回读并验证 |
+| POST | /jobs/validate | 与 /validate 请求相同。收完文件后 HTTP 202 返回任务，后台验证 |
+| GET | /jobs/{id} | 与 /tasks/{id} 相同。轮询时可带 compact=true，只取摘要时间线，按包读取详细字段 |
+| POST | /jobs/{id}/cancel | 请求取消单次任务。已进入发布阶段或已结束返回 409，批量任务用对应的批次接口 |
 | GET | /tasks | 返回任务摘要数组。可选 project_id 过滤，省略大体积的包、日志、报告、快照和批量明细 |
 | GET | /tasks/{id} | 返回任务、配置快照、日志、验证报告、包详情或批量明细 |
-| GET | /tasks/{id}/files/{key} | 通过 downloads 中已登记的 URL 下载制品，单次任务可有 pcap、config、report、markdown，批量还可有 zip 和 manifest |
+| GET | /tasks/{id}/packets | 单次任务按页获取完整数据包。offset 从 0 开始，limit 为 1 至 100，默认 100。返回 total、offset、packets |
+| GET | /tasks/{id}/packets/{index} | 单个包的完整字段、HEX 与 ASCII。index 从 1 开始 |
+| GET | /tasks/{id}/report | 单次任务返回不含包列表的验证报告，批次返回汇总报告 |
+| GET | /tasks/{id}/logs | 任务日志 |
+| GET | /tasks/{id}/files/{key} | 通过 downloads 中已登记的 URL 下载制品，单次任务可有 pcap、config、report、markdown，可转换的 PCAPNG 另有 classic，批量还可有 zip 和 manifest |
+
+后台生成与验证共用两个工作线程，最多接收 6 个未结束任务。HTTP 202 表示已受理。根据返回的 `id` 轮询 `GET /jobs/{id}?compact=true`，状态为 `queued`、`running` 或 `cancelling` 时继续等待，最终检查 `success`、`failed` 或 `cancelled`。取消在构造、验证和发布之间生效，已取消的生成任务不发布 PCAP。原有同步入口保持可用。下载时一律使用返回的 `downloads` 中的地址。
 
 会话配置优先级从低到高依次为引擎默认值、模板、项目默认值、本次 `scenario`。省略种子和起始时间时，服务生成对应值并写入 `input_snapshot`。网络地址使用字面 IP，Host 只进入 HTTP 报文。可用字段与默认值可从 `GET /templates/http-get` 的 scenario 查看，类型和约束见 [SessionSpec、PacketSpec](../packet_engine.py)。
 
@@ -83,11 +99,25 @@ assert len(packets) == task["packet_count"] == 9
 | 网络 | client_ip、server_ip、client_mac、server_mac、client_port、server_port、ttl、vlan、vlan_priority |
 | 时间与随机数 | seed、start_time 秒、interval 秒 |
 | TCP | tcp_mode 取 full、handshake 或 rst。window、mss、tcp_timestamp、client_isn、server_isn |
-| HTTP | method、url、host、request_headers、response_headers、response_status、auto_content_length、request_body、response_body |
+| HTTP | method、url、host、request_headers、response_headers、response_status、auto_content_length、request_body、response_body、exchanges |
 | 其他 | icmp_type、icmp_code、reply、dns_name、dns_answer、mqtt_client_id、modbus_unit、modbus_register、modbus_value |
 | 专家编辑 | overrides 数组，每项指定从 1 开始的 index，可修改 time、src、dst、src_mac、dst_mac、ttl、sport、dport、flags、seq、ack、window、icmp_type、icmp_code、payload_hex |
 
-响应中的 `status` 表示任务结果，report.status 表示校验结果。生成任务仅在回读有包、report.passed 为真且失败数为零时进入 success。警告单独保留。原始上传即使校验失败也能下载，生成任务校验失败时保留报告和配置。校验项有 status、packet、field、expected、actual、message 和 suggestion。相同规则的成功项只展示首条，统计按实际检查次数。tshark 默认为关闭，可显式传入 true；工具缺失时本地校验照常执行，增强项计入 skipped。
+多轮 HTTP/1.1 使用 `scenario.exchanges` 追加最多 31 轮，第一轮沿用上面的基础字段，要求开启自动长度。各轮共用地址、端口和 TCP 连接，按请求顺序配对。例如把以下请求提交到 `POST /jobs`，在同一连接中依次访问两条路径。
+
+~~~json
+{
+  "template_id": "http-get",
+  "scenario": {
+    "url": "/first",
+    "exchanges": [{"method":"GET", "url":"/second", "response_status":404, "response_body":"未找到"}]
+  }
+}
+~~~
+
+验证报告区分 `format`、报文结构 `wire_status` 和协议语义 `semantic_status`。遇到分片缺失或未完成的上层解析时，查看 `partial` 和 `scope_warnings`。启用 TShark 后，`tshark.compared_fields`、`unchecked_fields` 和 `mismatch_count` 记录字段覆盖情况，`external_mismatches` 最多保存前 200 个差异。上传 PCAPNG 时 `downloads.pcap` 为原件。时间戳可转换且经典 PCAP 通过回读时，`downloads.classic` 提供微秒精度的转换文件。接口与注释元数据保留在原件。
+
+响应中的 `status` 表示任务结果，report.status 表示校验结果。生成任务仅在回读有包、report.passed 为真且失败数为零时进入 success。警告单独保留。原始上传即使校验失败也能下载，生成任务校验失败时保留报告和配置。校验项有 status、packet、field、expected、actual、message 和 suggestion。相同规则的成功项只展示首条，统计按实际检查次数。tshark 默认为关闭，可显式传入 true。工具缺失时本地校验照常执行，增强项计入 skipped。
 
 ## 批量制作
 
@@ -99,7 +129,7 @@ assert len(packets) == task["packet_count"] == 9
 | GET | /batches/{id}/items/{index} | 从已完成批次的 ZIP 中读取成功记录，返回重验报告和包时间线。index 取清单中从 1 开始的记录编号 |
 | GET | /batches/{id}/items/{index}/pcap | 直接下载相应的 PCAP 字节，失败与跳过项返回 404 |
 | POST | /batches/{id}/pause、/resume、/cancel | 暂停分配新行、继续或请求取消。正在写入的行处理完后再打包 |
-| POST | /batches/{id}/retry | 使用已保存的场景、种子和时间重做整批，返回新任务和新下载地址 |
+| POST | /batches/{id}/retry | 按快照创建新批次。INTERRUPTED 中断的批次会复验已保存的成功项，摘要与报文均匹配才复用，其他条目重新生成。普通重试重做整批 |
 
 ~~~json
 {
@@ -122,8 +152,8 @@ format 取 csv、jsonl 或 matrix，source 传原文。CSV 表头和 JSONL 键�
 
 ## 错误和限制
 
-- 业务输入错误返回 JSON 对象，包含 code、message、details。HTTP 422 表示字段或归档无效，404 表示对象或文件缺失，409 表示任务状态冲突，413 表示超出大小限制，429 表示队列繁忙。
+- 业务输入错误返回 JSON 对象，包含 code、message、details。HTTP 422 表示字段或归档无效，404 表示对象或文件缺失，409 表示任务状态冲突，413 表示超出大小限制，429 表示队列繁忙，503 表示服务暂时不可用或数据库忙，507 表示磁盘可用空间不足。
 - 已完成的验证请求即使发现损坏文件，也会正常返回 HTTP 200 与 status=failed 的任务，便于查看失败包和字段。检查任务状态后再选择下载项。
-- 单个 PCAP 最多 16 MiB、5000 包。单个正文上限 262144 UTF-8 字节，UDP 数据报另受协议大小限制。普通 JSON 入口上限 4 MiB，模板导入上限 3 MiB。
+- 单个 PCAP 或 PCAPNG 最多 16 MiB、5000 包。单个正文上限 262144 UTF-8 字节，UDP 数据报另受协议大小限制。普通 JSON 入口上限 4 MiB，模板导入上限 3 MiB。
 - 项目 ZIP 最大 64 MiB，展开后最大 128 MiB，最多 4096 个条目。导入使用新目录并按内部标识重建路径。归档中的批量清单保留原任务标识和配置快照，导入后应通过新任务的 downloads 下载。
 - 服务面向本机单用户，使用同源页面或本机开发代理。前端构建完成后从根路径进入，页面路由刷新由后端回退到 index.html。

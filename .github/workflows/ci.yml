@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ['3.11', '3.12', '3.13']
+        include:
+          - os: windows-latest
+            python: '3.13'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: '**/requirements*.txt'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install backend and test dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Check Python dependencies
+        run: python -m pip check
+      - name: Install locked frontend dependencies before pytest runs tsc
+        run: npm --prefix frontend ci
+      - name: Compile Python
+        run: python -m compileall -q backend/app backend/batches.py *.py
+        shell: bash
+      - name: Test core, CLI and API
+        run: python -m pytest -q --tb=short --junitxml=pytest.xml
+      - name: Smoke-test the actual CLI
+        run: python txt_2_pcap.py examples/http.csv smoke.pcap --seed 42 --start-time 1700000000 --strict-encoding
+      - name: Typecheck and build production UI
+        run: npm --prefix frontend run build
+      - name: Install Chromium
+        if: runner.os == 'Linux' && matrix.python == '3.13'
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Browser regression against isolated Uvicorn
+        if: runner.os == 'Linux' && matrix.python == '3.13'
+        run: npm --prefix frontend run test:e2e
+      - name: Assemble distribution and SHA256
+        if: runner.os == 'Linux' && matrix.python == '3.13'
+        run: python scripts/package_studio.py
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux' && matrix.python == '3.13'
+        with:
+          name: studio-bundle
+          path: release/studio-*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reports-${{ matrix.os }}-${{ matrix.python }}
+          path: |
+            pytest.xml
+            frontend/test-results/browser.xml
+            frontend/test-results/**/test-failed-*.png
+          if-no-files-found: warn

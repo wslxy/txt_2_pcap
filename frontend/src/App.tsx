@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import {
   BookOpen,
@@ -13,10 +13,12 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react'
-import { useHealth, useProjects } from './api'
+import { useHealth, useProjects, useReadiness } from './api'
 import { Loading } from './ui'
 import { Dashboard, TaskList } from './Dashboard'
 import Onboarding, { ONBOARDING_STORAGE_KEY } from './Onboarding'
+import AppErrorBoundary from './AppErrorBoundary'
+import { safeGet, safeSet } from './storage'
 
 const Builder = lazy(() => import('./Builder'))
 const Templates = lazy(() => import('./Templates'))
@@ -51,15 +53,26 @@ function Brand() {
 export default function App() {
   const projects = useProjects()
   const health = useHealth()
+  const readiness = useReadiness()
+  const online = health.isSuccess && readiness.isSuccess
+  const state = health.isError
+    ? '服务离线 · 点击重试'
+    : readiness.isError
+      ? '服务未就绪 · 点击重试'
+      : online
+        ? '本地服务已连接'
+        : '正在连接本地服务…'
   const navigate = useNavigate()
   const location = useLocation()
-  const [selected, setSelected] = useState(() => localStorage.getItem('studio.project') || 'default')
+  const [selected, setSelected] = useState(() => safeGet('studio.project') || 'default')
   const [expanded, setExpanded] = useState(false)
-  const [onboardingOpen, setOnboardingOpen] = useState(() => localStorage.getItem(ONBOARDING_STORAGE_KEY) !== 'done')
+  const [onboardingOpen, setOnboardingOpen] = useState(() => safeGet(ONBOARDING_STORAGE_KEY) !== 'done')
+  const navToggleRef = useRef<HTMLButtonElement>(null)
+  const sidebarRef = useRef<HTMLElement>(null)
   const project = projects.data?.find((p) => p.id === selected) || projects.data?.[0]
   const projectId = project?.id || selected
   function switchProject(id: string) {
-    localStorage.setItem('studio.project', id)
+    safeSet('studio.project', id)
     setSelected(id)
     setExpanded(false)
     if (location.pathname.startsWith('/tasks/')) navigate('/tasks')
@@ -67,7 +80,7 @@ export default function App() {
     else if (location.pathname === '/builder') navigate('/builder', { replace: true, state: null })
   }
   function completeOnboarding() {
-    localStorage.setItem(ONBOARDING_STORAGE_KEY, 'done')
+    safeSet(ONBOARDING_STORAGE_KEY, 'done')
     setOnboardingOpen(false)
   }
   function navigateFromOnboarding(route: string) {
@@ -84,24 +97,55 @@ export default function App() {
   }, [location])
   useEffect(() => {
     if (!expanded) return
+    const opener = navToggleRef.current
+    const desktop = window.matchMedia('(min-width: 931px)')
+    const onResize = () => {
+      if (desktop.matches) setExpanded(false)
+    }
+    sidebarRef.current?.querySelector<HTMLElement>('[aria-label="关闭导航"]')?.focus()
     function close(event: KeyboardEvent) {
       if (event.key === 'Escape') setExpanded(false)
     }
+    desktop.addEventListener('change', onResize)
     window.addEventListener('keydown', close)
-    return () => window.removeEventListener('keydown', close)
+    return () => {
+      desktop.removeEventListener('change', onResize)
+      window.removeEventListener('keydown', close)
+      opener?.focus()
+    }
   }, [expanded])
   return (
     <>
-      <header className="mobile-bar">
+      <header className="mobile-bar" inert={expanded || onboardingOpen}>
         <Brand />
-        <button type="button" aria-label="展开导航" className="icon-btn" onClick={() => setExpanded(true)}>
+        <button
+          ref={navToggleRef}
+          type="button"
+          aria-label="展开导航"
+          aria-expanded={expanded}
+          aria-controls="studio-sidebar"
+          className="icon-btn"
+          onClick={() => setExpanded(true)}
+        >
           <Menu />
         </button>
       </header>
       {expanded && (
-        <button type="button" aria-label="收起导航" className="backdrop" onClick={() => setExpanded(false)} />
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label="收起导航"
+          className="backdrop"
+          onClick={() => setExpanded(false)}
+        />
       )}
-      <aside className={'sidebar' + (expanded ? ' open' : '')}>
+      <aside
+        id="studio-sidebar"
+        ref={sidebarRef}
+        inert={onboardingOpen}
+        className={'sidebar' + (expanded ? ' open' : '')}
+        aria-label="主导航"
+      >
         <div className="sidebar-top">
           <Brand />
           <button type="button" className="icon-btn" aria-label="关闭导航" onClick={() => setExpanded(false)}>
@@ -123,7 +167,7 @@ export default function App() {
           </select>
           <ChevronDown />
         </label>
-        <nav>
+        <nav aria-label="产品模块">
           {links.map(([path, label, Icon]) => (
             <NavLink key={path} to={path} end={path === '/'} onClick={() => setExpanded(false)}>
               <Icon />
@@ -137,45 +181,51 @@ export default function App() {
           className="connection"
           onClick={() => {
             health.refetch()
+            readiness.refetch()
             projects.refetch()
           }}
         >
-          <span className={health.isSuccess ? 'online' : health.isError ? 'offline' : ''} />
-          {health.isSuccess ? '本地服务已连接' : health.isError ? '服务离线 · 点击重试' : '正在连接本地服务…'}
+          <span className={online ? 'online' : health.isError || readiness.isError ? 'offline' : ''} />
+          {state}
         </button>
       </aside>
-      <main key={projectId}>
-        <Suspense fallback={<Loading />}>
-          <Routes>
-            <Route path="/" element={<Dashboard projectId={projectId} onOpenOnboarding={() => setOnboardingOpen(true)} />} />
-            <Route
-              path="/builder"
-              element={
-                projects.isPending ? (
-                  <Loading />
-                ) : (
-                  <Builder key={location.key} projectId={projectId} project={project} />
-                )
-              }
-            />
-            <Route path="/templates" element={<Templates projectId={projectId} />} />
-            <Route path="/batch/:id?" element={<Batch projectId={projectId} />} />
-            <Route path="/validate" element={<Validate projectId={projectId} />} />
-            <Route path="/tasks" element={<TaskList projectId={projectId} />} />
-            <Route
-              path="/tasks/:id"
-              element={<TaskView projectId={projectId} selectProject={switchProject} />}
-            />
-            <Route
-              path="/projects"
-              element={<Projects projectId={projectId} selectProject={switchProject} />}
-            />
-            <Route path="/knowledge" element={<Knowledge />} />
-            <Route path="*" element={<Navigate replace to="/" />} />
-          </Routes>
-        </Suspense>
+      <main key={projectId} inert={expanded || onboardingOpen}>
+        <AppErrorBoundary key={location.pathname}>
+          <Suspense fallback={<Loading />}>
+            <Routes>
+              <Route
+                path="/"
+                element={<Dashboard projectId={projectId} onOpenOnboarding={() => setOnboardingOpen(true)} />}
+              />
+              <Route
+                path="/builder"
+                element={
+                  projects.isPending ? (
+                    <Loading />
+                  ) : (
+                    <Builder key={location.key} projectId={projectId} project={project} />
+                  )
+                }
+              />
+              <Route path="/templates" element={<Templates projectId={projectId} />} />
+              <Route path="/batch/:id?" element={<Batch projectId={projectId} />} />
+              <Route path="/validate" element={<Validate projectId={projectId} />} />
+              <Route path="/tasks" element={<TaskList projectId={projectId} />} />
+              <Route
+                path="/tasks/:id"
+                element={<TaskView projectId={projectId} selectProject={switchProject} />}
+              />
+              <Route
+                path="/projects"
+                element={<Projects projectId={projectId} selectProject={switchProject} />}
+              />
+              <Route path="/knowledge" element={<Knowledge />} />
+              <Route path="*" element={<Navigate replace to="/" />} />
+            </Routes>
+          </Suspense>
+        </AppErrorBoundary>
       </main>
-      <Onboarding open={onboardingOpen} onComplete={completeOnboarding} onNavigate={navigateFromOnboarding} />
+      {onboardingOpen && <Onboarding onComplete={completeOnboarding} onNavigate={navigateFromOnboarding} />}
     </>
   )
 }

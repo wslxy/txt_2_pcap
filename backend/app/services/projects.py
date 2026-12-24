@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -19,13 +20,15 @@ from pcap_validation import report_markdown, validate_pcap
 from ..schemas import Name, Project, TaskLog
 from ..store import ACTIVE, APIError, Store, atomic_bytes, encode, new_id, now, project_record
 from ..templates import custom_template, make_template
+from .reports import write_report
+from capture_formats import PCAPNG, classic_bytes
 
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_EXPANDED = 128 * 1024 * 1024
 MAX_ENTRIES = 4096
 FOLDERS = ("templates", "scenarios", "batch_jobs", "validation_reports", "artifacts")
 EXTENSIONS = {"pcap": ".pcap", "report": ".json", "markdown": ".md", "config": ".json",
-              "zip": ".zip", "manifest": ".json"}
+              "zip": ".zip", "manifest": ".json", "classic": ".pcap"}
 
 
 class ArchivedTask(BaseModel):
@@ -147,6 +150,8 @@ def _check_batch(task: dict, folder: Path) -> None:
     with ZipFile(folder / task["files"]["zip"]) as archive:
         _check_archive(archive)
         if (manifest != _json(archive, "manifest.json") or manifest["items"] != task["items"]
+                or task["input_snapshot"] != _json(archive, "config.json")
+                or any(manifest.get(k) != task[k] for k in ("completed", "total", "succeeded", "failed_count", "packet_count"))
                 or task["status"] != manifest["status"] or len(task["items"]) != len(rows)):
             raise ValueError("批量清单与归档任务不一致")
         seen = set()
@@ -164,10 +169,15 @@ def _check_batch(task: dict, folder: Path) -> None:
                         or not row.scenario or row.error):
                     raise ValueError("批量制品与配置不一致")
                 seen.add(name)
-                capture.write_bytes(archive.read(name))
+                data = archive.read(name)
+                if item.get('sha256') and hashlib.sha256(data).hexdigest() != item['sha256']:
+                    raise ValueError('批量文件与原始摘要不符')
+                capture.write_bytes(data)
                 report = validate_pcap(capture, expected=row.scenario)
                 if not report["passed"] or report["packet_count"] != item["packet_count"]:
                     raise ValueError("导入的批量制品未通过重新校验")
+        if seen != {path for path in archive.namelist() if path.startswith("success/") and not path.endswith("/")}:
+            raise ValueError("成功文件与批量清单不匹配")
     task["filename"] = task["files"]["zip"]
 
 
@@ -190,18 +200,26 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
         if key == "config" and json.loads(data) != record.input_snapshot:
             raise ValueError("配置文件与任务快照不一致")
         name = {"pcap": f"capture-{task_id[:8]}.pcap", "zip": "batch.zip", "markdown": "report.md"}
+        if key == "pcap" and data.startswith(PCAPNG):
+            name["pcap"] += "ng"
         path = folder / name.get(key, key + EXTENSIONS[key])
         atomic_bytes(path, data)
         store.link_file(task, key, path.name)
     if record.kind == "batch":
         _check_batch(task, folder)
     elif "pcap" in task["files"]:
+        if record.kind == "generate" and record.status != "success":
+            raise ValueError("失败的生成任务不得发布文件")
         path = folder / task["files"]["pcap"]
         expected = SessionSpec.model_validate(record.input_snapshot) if record.kind == "generate" else None
         report = validate_pcap(path, expected=expected)
         if record.status == "success" and not report["passed"]:
             raise ValueError("导入制品重新校验失败")
-        store.save_json(task_id, "report.json", report)
+        if "classic" in task["files"]:
+            if report["format"] != "pcapng" or (folder / task["files"]["classic"]).read_bytes() != classic_bytes(path):
+                raise ValueError("经典 PCAP 与上传文件不一致")
+            report["classic_available"] = True
+        write_report(folder, report)
         atomic_bytes(folder / "report.md", report_markdown(report).encode())
         store.link_file(task, "report", "report.json")
         store.link_file(task, "markdown", "report.md")

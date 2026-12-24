@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link, Navigate, useParams } from 'react-router-dom'
 import { ArrowLeft, ChevronDown, SlidersHorizontal } from 'lucide-react'
 import { request } from './api'
@@ -14,9 +14,14 @@ export default function TaskView({ projectId, selectProject }: Props) {
   const { id } = useParams()
   const detail = useQuery({
     queryKey: ['task', id],
-    queryFn: () => request<TaskDetail>('/tasks/' + encodeURIComponent(id!)),
+    queryFn: ({ signal }) =>
+      request<TaskDetail>('/tasks/' + encodeURIComponent(id!) + '?compact=true', { signal }),
     refetchInterval: (query) =>
       ['queued', 'running', 'cancelling'].includes(query.state.data?.status || '') ? 2000 : false,
+  })
+  const cancel = useMutation({
+    mutationFn: () => request('/jobs/' + encodeURIComponent(id!) + '/cancel', { method: 'POST' }),
+    onSettled: () => detail.refetch(),
   })
   const task = detail.data
   if (detail.isPending) return <Loading />
@@ -36,6 +41,15 @@ export default function TaskView({ projectId, selectProject }: Props) {
           <div className="row">
             <h2>{task.name}</h2>
             <Status value={task.status} />
+            {task.stage && ['running', 'queued'].includes(task.status) && (
+              <button
+                className="btn small danger"
+                disabled={cancel.isPending}
+                onClick={() => cancel.mutate()}
+              >
+                取消任务
+              </button>
+            )}
           </div>
           {task.project_id !== projectId ? (
             <button type="button" className="btn small" onClick={() => selectProject(task.project_id)}>
@@ -63,6 +77,7 @@ export default function TaskView({ projectId, selectProject }: Props) {
             {task.random_seed != null && <span>随机种子 {task.random_seed}</span>}
           </div>
           {task.error_message && <Failure error={task.error_message} />}
+          <Failure error={cancel.error} />
           <Downloads task={task} />
           <details className="disclosure">
             <summary>
@@ -82,7 +97,13 @@ export default function TaskView({ projectId, selectProject }: Props) {
         </div>
       </section>
       {task.report && (
-        <Timeline packets={task.packets} report={task.report} showReport={task.kind === 'validate'} />
+        <Timeline
+          key={task.id}
+          taskId={task.compact ? task.id : undefined}
+          packets={task.packets}
+          report={task.report}
+          showReport={task.kind === 'validate'}
+        />
       )}
     </div>
   )

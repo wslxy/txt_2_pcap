@@ -11,7 +11,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, FastAPI, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -21,8 +21,10 @@ from starlette.exceptions import HTTPException
 from pcap_validation import MAX_CAPTURE_SIZE, tshark_info
 
 from . import VERSION
-from .schemas import Project, Scenario, Template, input_issue
+from .schemas import Cleanup, Project, Scenario, Template, input_issue
 from .services.captures import generate, preview, validate_upload
+from .services.jobs import CaptureJobs
+from .services.reports import packet_page, timeline
 from .services.projects import MAX_ARCHIVE, copy_project, export_project, import_project
 from .store import APIError, Store, encode, public_task
 from .templates import custom_template, make_template
@@ -34,7 +36,7 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 MIME = {
     "pcap": "application/vnd.tcpdump.pcap", "zip": "application/zip",
     "report": "application/json", "manifest": "application/json", "config": "application/json",
-    "markdown": "text/markdown",
+    "markdown": "text/markdown", "classic": "application/vnd.tcpdump.pcap",
 }
 
 
@@ -45,7 +47,7 @@ def error(status: int, code: str, message: str, details=None) -> JSONResponse:
 def _request_limit(path: str) -> int:
     if path == "/api/projects/import":
         return MAX_ARCHIVE + MIB
-    if path == "/api/validate" or path.startswith("/api/batches"):
+    if path in {"/api/validate", "/api/jobs/validate"} or path.startswith("/api/batches"):
         return MAX_CAPTURE_SIZE + MIB
     return 4 * MIB
 
@@ -121,6 +123,8 @@ def _errors(app: FastAPI) -> None:
     @app.exception_handler(OSError)
     @app.exception_handler(sqlite3.Error)
     async def io_error(_request, exc):
+        if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return error(503, "DATABASE_BUSY", "数据库正在写入，请稍后重试")
         return error(500, "IO_ERROR", "本地存储操作失败，请检查数据目录和可用空间")
 
 
@@ -154,17 +158,22 @@ def _project_routes(api: APIRouter, store: Store) -> None:
     def duplicate_project(project_id: str):
         return copy_project(store, project_id)
 
+    @api.post("/projects/{project_id}/cleanup")
+    def cleanup(project_id: str, body: Cleanup):
+        return store.cleanup(project_id, body.days, body.confirmed_ids)
+
     @api.get("/projects/{project_id}/export")
     def download_project(project_id: str):
-        data = export_project(store, project_id)
+        with store.file_lock:
+            data = export_project(store, project_id)
         return Response(data, media_type="application/zip", headers={
             "Content-Disposition": f'attachment; filename="project-{project_id}.zip"'})
 
 
 def _template_routes(api: APIRouter, store: Store) -> None:
     @api.get("/templates")
-    def templates(project_id: str = "default"):
-        return store.list_templates(project_id)
+    def templates(project_id: str = "default", compact: bool = False):
+        return store.list_templates(project_id, compact=compact)
 
     @api.post("/templates")
     def create_template(body: Template):
@@ -210,8 +219,20 @@ def _template_routes(api: APIRouter, store: Store) -> None:
             "Content-Disposition": f'attachment; filename="template-{template_id}.json"'})
 
 
-def _task_routes(api: APIRouter, store: Store) -> None:
+def _task_routes(api: APIRouter, store: Store, jobs: CaptureJobs) -> None:
     slots = threading.BoundedSemaphore(4)
+
+    @api.post("/jobs", status_code=202)
+    def enqueue_capture(body: Scenario):
+        return jobs.generate(body)
+
+    @api.post("/jobs/validate", status_code=202)
+    def enqueue_validation(file: UploadFile, project_id: str = "default", tshark: bool = False):
+        return jobs.validate(project_id, file.filename or "", _upload(file, MAX_CAPTURE_SIZE), tshark)
+
+    @api.post("/jobs/{task_id}/cancel")
+    def cancel_job(task_id: str):
+        return jobs.cancel(task_id)
 
     @api.post("/preview")
     def preview_capture(body: Scenario):
@@ -232,20 +253,55 @@ def _task_routes(api: APIRouter, store: Store) -> None:
     def tasks(project_id: str | None = None):
         return store.list_tasks(project_id)
 
+    @api.get("/jobs/{task_id}")
     @api.get("/tasks/{task_id}")
-    def task(task_id: str):
-        return public_task(store.get_task(task_id))
+    def task(task_id: str, compact: bool = False):
+        task = store.get_task(task_id, include_report=not compact)
+        if compact and task["kind"] != "batch" and "report" in task["files"]:
+            data = timeline(store, task)
+            task.update(packets=data["rows"], report=data["report"], compact=True)
+        return public_task(task)
 
-    @api.get("/tasks/{task_id}/files/{key}")
+    @api.get("/tasks/{task_id}/report")
+    def report(task_id: str):
+        task = store.get_task(task_id, include_report=False)
+        if task["kind"] == "batch":
+            return json.loads(store.download_path(task, 'report').read_bytes())
+        return timeline(store, task)["report"]
+
+    @api.get("/tasks/{task_id}/logs")
+    def logs(task_id: str):
+        return store.get_task(task_id, include_report=False)["logs"]
+
+    @api.get("/tasks/{task_id}/packets")
+    def packets(task_id: str, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100)):
+        task = store.get_task(task_id, include_report=False)
+        if task["kind"] == "batch":
+            raise APIError(404, "USE_BATCH_ITEM", "请选择单条批量记录")
+        return packet_page(store, task, offset, limit)
+
+    @api.get("/tasks/{task_id}/packets/{index}")
+    def packet(task_id: str, index: int):
+        if index < 1 or not (page := packets(task_id, index - 1, 1)["packets"]):
+            raise APIError(404, "PACKET_NOT_FOUND", "数据包不存在")
+        return page[0]
+
+    def hold_download(task_id: str):
+        with store.hold_files(task_id):
+            yield
+
+    @api.get("/tasks/{task_id}/files/{key}", dependencies=[Depends(hold_download)])
     def download(task_id: str, key: str):
         task = store.get_task(task_id, include_report=False)
         path = store.download_path(task, key)
         filename = path.name if key == "pcap" else f"{path.stem}-{task_id[:8]}{path.suffix}"
-        return FileResponse(path, filename=filename, media_type=MIME.get(key, "application/octet-stream"))
+        mime = "application/x-pcapng" if path.suffix == ".pcapng" else MIME.get(key, "application/octet-stream")
+        return FileResponse(path, filename=filename, media_type=mime)
 
 
 def create_app(data_dir: Path | None = None) -> FastAPI:
     store = Store(data_dir or Path(os.environ.get("TXT2PCAP_DATA", BACKEND / "data")))
+    jobs = CaptureJobs(store)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -253,11 +309,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         try:
             yield
         finally:
+            jobs.shutdown()
             if shutdown:
                 shutdown()
 
     app = FastAPI(title="Txt2Pcap Studio", version=VERSION, lifespan=lifespan)
     app.state.store = store
+    app.state.jobs = jobs
     app.add_middleware(LocalRequests)
     _errors(app)
     api = APIRouter(prefix="/api")
@@ -266,9 +324,19 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def health():
         return {"status": "ok", "version": VERSION, "tshark": tshark_info()}
 
+    @api.get("/ready")
+    def ready():
+        evidence = store.readiness()
+        evidence["queue"] = app.state.batch_queue.stats()
+        evidence["jobs"] = jobs.stats()
+        evidence["frontend_built"] = (FRONTEND / "index.html").is_file()
+        evidence["ready"] = evidence["ready"] and evidence["queue"]["open"] and evidence["jobs"]["open"]
+        status_code = 200 if evidence["ready"] else 503
+        return JSONResponse({"status": "ready" if evidence["ready"] else "not_ready", **evidence}, status_code=status_code)
+
     _project_routes(api, store)
     _template_routes(api, store)
-    _task_routes(api, store)
+    _task_routes(api, store, jobs)
     app.include_router(api)
     from backend.batches import register_batches
 

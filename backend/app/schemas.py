@@ -53,6 +53,11 @@ class Project(RequestModel):
         return SessionSpec.model_validate(value).model_dump(mode="json", exclude_unset=True)
 
 
+class Cleanup(RequestModel):
+    days: int = Field(ge=0, le=36500)
+    confirmed_ids: list[Name] | None = None
+
+
 class Scenario(RequestModel):
     name: Name = "手动构造"
     project_id: Name = "default"

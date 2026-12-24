@@ -87,12 +87,13 @@ def _csv_rows(source: str) -> Iterator[tuple[int, dict, str]]:
             yield line, {}, f"CSV 需要 {len(keys)} 列，实际 {len(values)} 列"
             continue
         record = {k: v for k, v in zip(keys, values) if v or k in {"request_body", "response_body"}}
-        if "overrides" in record:
-            try:
-                record["overrides"] = _json(record["overrides"])
-            except ValueError:
-                yield line, {}, "overrides 需要 JSON 数组"
-                continue
+        try:
+            for key in ("overrides", "exchanges"):
+                if key in record:
+                    record[key] = _json(record[key])
+        except ValueError:
+            yield line, {}, f"{key} 需要 JSON 数组"
+            continue
         yield line, record, ""
 
 

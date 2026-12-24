@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sqlite3
 import threading
+import tempfile
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,7 @@ import scapy
 
 from . import VERSION
 from .schemas import Artifact
+from .migrations import BUSY_MS, SCHEMA_VERSION, begin_write, migrate, version
 
 ACTIVE = {"running", "paused", "queued", "cancelling"}
 HEAVY_FIELDS = {"input_snapshot", "logs", "report", "packets", "items", "files"}
@@ -81,16 +84,20 @@ class Store:
         self.artifacts = self.root / "artifacts"
         self._init_lock = threading.Lock()
         self._ready = False
+        self.file_lock = threading.RLock()
+        self.downloads: dict[str, int] = {}
+        self.reserve_bytes = max(0, int(os.environ.get('TXT2PCAP_RESERVE_MIB', '32'))) * 1024**2
 
     @contextmanager
     def connect(self, *, write=False):
         self.initialize()
-        db = sqlite3.connect(self.db_path, timeout=15)
+        db = sqlite3.connect(self.db_path, timeout=BUSY_MS / 1000)
         try:
             with db:
                 db.execute("PRAGMA foreign_keys=ON")
+                db.execute(f"PRAGMA busy_timeout={BUSY_MS}")
                 if write:
-                    db.execute("BEGIN IMMEDIATE")
+                    begin_write(db)
                 yield db
         finally:
             db.close()
@@ -102,24 +109,11 @@ class Store:
             self.artifacts.mkdir(exist_ok=True, parents=True)
             if self.artifacts.resolve() != self.artifacts:
                 raise RuntimeError("制品目录指向其他位置")
-            db = sqlite3.connect(self.db_path, timeout=15)
+            db = sqlite3.connect(self.db_path, timeout=BUSY_MS / 1000)
             try:
                 with db:
-                    db.executescript("""
-                        PRAGMA journal_mode=WAL;
-                        CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, doc TEXT NOT NULL);
-                        CREATE TABLE IF NOT EXISTS templates(
-                            id TEXT PRIMARY KEY,
-                            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                            doc TEXT NOT NULL
-                        );
-                        CREATE TABLE IF NOT EXISTS tasks(
-                            id TEXT PRIMARY KEY,
-                            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                            doc TEXT NOT NULL, summary TEXT NOT NULL
-                        );
-                        CREATE INDEX IF NOT EXISTS task_project ON tasks(project_id);
-                    """)
+                    db.execute("PRAGMA foreign_keys=ON")
+                    migrate(db, self.db_path)
                     default = project_record({"name": "默认项目", "description": "", "tags": [], "defaults": {}})
                     default["id"] = "default"
                     db.execute("INSERT OR IGNORE INTO projects VALUES (?,?)", ("default", encode(default)))
@@ -127,6 +121,15 @@ class Store:
                     for task_id, summary in db.execute("SELECT id,summary FROM tasks").fetchall():
                         if json.loads(summary)["status"] in ACTIVE:
                             task = self._read(db, "tasks", task_id)
+                            if task["kind"] == "batch":
+                                saved = [json.loads(row[0]) for row in db.execute(
+                                    "SELECT item FROM batch_checkpoint WHERE task_id=? ORDER BY row_index", (task_id,)
+                                )]
+                                if saved:
+                                    task.update(items=saved, completed=len(saved),
+                                                succeeded=sum(i["status"] == "success" for i in saved),
+                                                failed_count=sum(i["status"] == "failed" for i in saved),
+                                                packet_count=sum(i["packet_count"] for i in saved))
                             task.update(status="failed", error_code="INTERRUPTED", finished_at=now(),
                                         error_message="服务已重启，任务中断，可重试")
                             task["logs"].append({"time": now(), "message": task["error_message"]})
@@ -134,6 +137,7 @@ class Store:
                 self._ready = True
             finally:
                 db.close()
+        self.drain_deletions()
 
     @staticmethod
     def _read(db, table: str, item_id: str) -> dict:
@@ -174,27 +178,105 @@ class Store:
     def delete_project(self, project_id: str) -> None:
         if project_id == "default":
             raise APIError(409, "DEFAULT_PROJECT", "请保留默认项目")
-        with self.connect(write=True) as db:
+        with self.file_lock, self.connect(write=True) as db:
             self._read(db, "projects", project_id)
             rows = db.execute("SELECT id,summary FROM tasks WHERE project_id=?", (project_id,)).fetchall()
-            if any(json.loads(summary)["status"] in ACTIVE for _, summary in rows):
-                raise APIError(409, "PROJECT_BUSY", "请先等待或取消运行中的任务")
+            if any(json.loads(summary)["status"] in ACTIVE or task_id in self.downloads for task_id, summary in rows):
+                raise APIError(409, "PROJECT_BUSY", "请先等待任务或下载结束")
+            db.executemany("INSERT INTO pending_deletions VALUES (?)", [(row[0],) for row in rows])
             db.execute("DELETE FROM projects WHERE id=?", (project_id,))
-        for task_id, _ in rows:
-            shutil.rmtree(self.task_dir(task_id), ignore_errors=True)
+        self.drain_deletions()
 
-    def list_templates(self, project_id: str = "default") -> list[dict]:
+    def drain_deletions(self) -> None:
+        """Only remove directories explicitly queued by a committed deletion."""
+        with self.file_lock:
+            with self.connect() as db:
+                ids = db.execute("SELECT task_id FROM pending_deletions WHERE task_id NOT IN (SELECT id FROM tasks)").fetchall()
+            completed = []
+            for (key,) in ids:
+                try:
+                    path = self.task_dir(key)
+                    if path.exists():
+                        shutil.rmtree(path)
+                    completed.append((key,))
+                except (OSError, APIError):
+                    continue
+            if completed:
+                with self.connect(write=True) as db:
+                    db.executemany("DELETE FROM pending_deletions WHERE task_id=?", completed)
+
+    @contextmanager
+    def hold_files(self, task_id: str):
+        with self.file_lock:
+            self.downloads[task_id] = self.downloads.get(task_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self.file_lock:
+                self.downloads[task_id] -= 1
+                if not self.downloads[task_id]:
+                    del self.downloads[task_id]
+
+    def checkpoint(self, task_id: str, item: dict) -> None:
+        with self.connect(write=True) as db:
+            db.execute("INSERT OR REPLACE INTO batch_checkpoint VALUES (?,?,?,?)",
+                       (task_id, item["index"], encode(item), now()))
+
+    def cleanup(self, project_id: str, days: int, confirmed: list[str] | None = None) -> dict:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        with self.file_lock:
+            with self.connect(write=confirmed is not None) as db:
+                self._read(db, "projects", project_id)
+                ids = []
+                total_bytes = 0
+                for key, raw in db.execute("SELECT id,summary FROM tasks WHERE project_id=?", (project_id,)):
+                    task = json.loads(raw)
+                    if task["status"] not in {"success", "partial", "failed", "cancelled"} or key in self.downloads:
+                        continue
+                    try:
+                        if datetime.fromisoformat(task["finished_at"]) > cutoff:
+                            continue
+                    except (ValueError, TypeError):
+                        continue
+                    ids.append(key)
+                    total_bytes += sum(p.stat().st_size for p in self.task_dir(key).rglob("*") if p.is_file())
+                if confirmed is not None:
+                    if not ids or sorted(ids) != sorted(confirmed):
+                        raise APIError(409, "CLEANUP_CHANGED", "可清理的任务已改变，请重新预览")
+                    db.executemany("INSERT INTO pending_deletions VALUES (?)", [(key,) for key in ids])
+                    db.executemany("DELETE FROM tasks WHERE id=?", [(key,) for key in ids])
+                    db.execute("INSERT INTO cleanup_log VALUES (?,?,?,?)", (now(), project_id, len(ids), total_bytes))
+            if confirmed is not None:
+                self.drain_deletions()
+            return {"task_ids": ids, "count": len(ids), "bytes": total_bytes, "deleted": confirmed is not None}
+
+    def list_templates(self, project_id: str = "default", *, compact: bool = False) -> list[dict]:
         from .templates import builtins
 
         with self.connect() as db:
             self._read(db, "projects", project_id)
             rows = db.execute("SELECT doc FROM templates WHERE project_id=? ORDER BY rowid DESC", (project_id,))
-            return builtins() + [json.loads(row[0]) for row in rows]
+            templates = builtins()
+            templates.extend(json.loads(row[0]) for row in rows)
+            if compact:
+                for template in templates:
+                    template.pop('scenario', None)
+            return templates
 
     def get_template(self, template_id: str, project_id: str = "default") -> dict:
-        for template in self.list_templates(project_id):
-            if template["id"] == template_id:
-                return template
+        from .templates import builtins
+
+        with self.connect() as db:
+            self._read(db, 'projects', project_id)
+            if re.fullmatch(r'[0-9a-f]{32}', template_id):
+                row = db.execute('SELECT doc FROM templates WHERE id=? AND project_id=?',
+                                 (template_id, project_id)).fetchone()
+                if row:
+                    return json.loads(row[0])
+            else:
+                for template in builtins():
+                    if template['id'] == template_id:
+                        return template
         raise APIError(404, "TEMPLATE_NOT_FOUND", "当前项目中找不到此模板")
 
     def save_template(self, template: dict, *, create: bool = True) -> dict:
@@ -244,6 +326,8 @@ class Store:
     def new_task(self, kind: str, project_id: str, name: str, snapshot: dict,
                  seed: int | None = None, template_id: str | None = None, **extras) -> dict:
         self.initialize()
+        if shutil.disk_usage(self.artifacts).free <= self.reserve_bytes:
+            raise APIError(507, 'LOW_DISK_SPACE', '可用磁盘空间低于预留值，请先清理历史任务')
         task_id = new_id()
         started = now()
         task = {
@@ -299,6 +383,10 @@ class Store:
                 self.link_file(task, key, filename)
             if "status" in fields and fields["status"] not in ACTIVE:
                 fields.setdefault("finished_at", now())
+                if 'stage' in task:
+                    fields['stage'] = fields['status']
+                if task["kind"] == "batch":
+                    db.execute("DELETE FROM batch_checkpoint WHERE task_id=?", (task_id,))
             task.update(fields)
             self._write_task(db, task)
             return task
@@ -342,3 +430,33 @@ class Store:
             if path.is_file():
                 return path
         raise APIError(404, "FILE_NOT_FOUND", "文件不存在或尚未完成")
+
+    def readiness(self) -> dict:
+        """Probe the actual data directory and writer, with a short lock budget."""
+        evidence = {"ready": False, "schema_version": None, "database": False,
+                    "artifacts_writable": False, "free_bytes": None, "pending_deletions": None}
+        try:
+            self.initialize()
+            with self.connect() as db:
+                db.execute("PRAGMA busy_timeout=200")
+                evidence["schema_version"] = version(db)
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE schema_version SET version=version")
+                evidence["pending_deletions"] = db.execute("SELECT COUNT(*) FROM pending_deletions").fetchone()[0]
+                db.rollback()
+                evidence["database"] = True
+        except (sqlite3.Error, OSError, ValueError, RuntimeError):
+            pass
+        try:
+            evidence["free_bytes"] = shutil.disk_usage(self.artifacts).free
+            if self.artifacts.resolve() == self.artifacts:
+                with tempfile.NamedTemporaryFile(dir=self.artifacts, prefix=".ready-") as probe:
+                    probe.write(b"1")
+                    probe.flush()
+                evidence["artifacts_writable"] = True
+        except OSError:
+            pass
+        evidence['reserve_bytes'] = self.reserve_bytes
+        evidence["ready"] = (evidence["database"] and evidence["schema_version"] == SCHEMA_VERSION
+                             and evidence["artifacts_writable"] and evidence["free_bytes"] > self.reserve_bytes)
+        return evidence

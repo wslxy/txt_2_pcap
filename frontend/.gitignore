@@ -2,3 +2,5 @@ node_modules/
 dist/
 .env.local
 *.tsbuildinfo
+test-results/
+playwright-report/

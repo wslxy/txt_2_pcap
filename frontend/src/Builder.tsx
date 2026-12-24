@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useCaptureJob } from './useCaptureJob'
 import { ArrowRight, ChevronDown, Eye, Layers, Play, Settings } from 'lucide-react'
 import { request } from './api'
 import {
@@ -48,18 +48,12 @@ export default function Builder({ projectId, project }: { projectId: string; pro
   const [preview, setPreview] = useState<Preview>()
   const [problem, setProblem] = useState<Error>()
   const [reload, setReload] = useState(0)
-  const client = useQueryClient()
-  const generate = useMutation({
-    mutationFn: (scenario: Scenario) =>
-      request<TaskDetail>('/generate', {
-        method: 'POST',
-        body: JSON.stringify({ project_id: projectId, name, template_id: origin?.id, scenario, tshark }),
-      }),
-    onSuccess: (task) => {
-      client.setQueryData(['task', task.id], task)
-      client.invalidateQueries({ queryKey: ['tasks', projectId] })
-    },
-  })
+  const generate = useCaptureJob((scenario: Scenario) =>
+    request<TaskDetail>('/jobs', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: projectId, name, template_id: origin?.id, scenario, tshark }),
+    }),
+  )
 
   function resetResult() {
     generate.reset()
@@ -110,12 +104,17 @@ export default function Builder({ projectId, project }: { projectId: string; pro
     update(result.scenario)
   }
   function changeProtocol(value: Scenario['protocol']) {
-    if (spec.overrides.length && !window.confirm('切换协议会清空逐包编辑，继续切换？')) return
+    if (
+      (spec.overrides.length || spec.exchanges.length) &&
+      !window.confirm('切换协议会清空逐包编辑和附加 HTTP 轮次，继续切换？')
+    )
+      return
     if (!draft.editTemplate) setOrigin(undefined)
     setName(value === 'http' ? 'HTTP ' + spec.method : value.toUpperCase() + ' 会话')
     update({
       protocol: value,
       tcp_mode: 'full',
+      exchanges: [],
       server_port: project?.defaults.server_port ?? null,
       overrides: [],
     })
@@ -135,6 +134,11 @@ export default function Builder({ projectId, project }: { projectId: string; pro
       <header className="page-header">
         <h1>手动构造</h1>
         <div className="row">
+          {generate.cancel && (
+            <button className="btn danger" onClick={generate.cancel}>
+              取消生成
+            </button>
+          )}
           <button className="btn" disabled={!ready} onClick={() => setSaving(true)}>
             <Layers />
             {editTemplate ? '更新模板' : '保存为模板'}
@@ -249,7 +253,7 @@ export default function Builder({ projectId, project }: { projectId: string; pro
             )}
           </div>
         )}
-        {generate.isError && <Failure error={generate.error} />}
+        <Failure error={generate.error} retry={generate.retry} />
         {task && (
           <section className="panel panel-body stack">
             <div className="row">
@@ -276,7 +280,8 @@ export default function Builder({ projectId, project }: { projectId: string; pro
           ) : (
             <Timeline
               key={task?.id || 'preview'}
-              packets={task?.packets || preview.packets}
+              taskId={task?.compact ? task.id : undefined}
+              packets={task?.report ? task.packets : preview.packets}
               report={task?.report || preview.report}
               edit={expert ? setEdit : undefined}
             />

@@ -1,5 +1,5 @@
 import { useState, type ComponentProps } from 'react'
-import { defaults, ports, type Scenario } from './model'
+import { defaults, ports, type Scenario, type HttpExchange } from './model'
 import { Tabs } from './ui'
 
 type FieldProps = Omit<ComponentProps<'input'>, 'onChange' | 'value' | 'type'> & { label: string }
@@ -426,6 +426,95 @@ function OtherFields({ spec: s, update }: FieldSet) {
   )
 }
 
+function Exchanges({ spec, update }: FieldSet) {
+  const rounds = spec.exchanges || []
+  const [selected, setSelected] = useState(0)
+  const current = rounds[selected]
+  function change(fields: Partial<HttpExchange>) {
+    update({ exchanges: rounds.map((round, i) => (i === selected ? { ...round, ...fields } : round)) })
+  }
+  function add() {
+    const round = {
+      method: 'GET',
+      url: '/page-' + (rounds.length + 2),
+      request_headers: '',
+      request_body: '',
+      response_status: 200,
+      response_headers: '',
+      response_body: 'OK',
+    }
+    setSelected(rounds.length)
+    update({ exchanges: [...rounds, round], auto_content_length: true })
+  }
+  return (
+    <div className="stack">
+      <p className="muted">首轮在「请求」和「响应」中编辑。附加轮次复用当前 TCP 连接，自动计算消息长度。</p>
+      <button type="button" className="btn" disabled={rounds.length >= 31} onClick={add}>
+        添加一轮请求与响应
+      </button>
+      {current && (
+        <>
+          <label className="field">
+            编辑轮次
+            <select value={selected} onChange={(e) => setSelected(Number(e.target.value))}>
+              {rounds.map((round, i) => (
+                <option key={i} value={i}>
+                  第 {i + 2} 轮 · {round.method} {round.url}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="extra-pair">
+            <TextField label="请求方法" value={current.method} change={(method) => change({ method })} />
+            <TextField label="URL" value={current.url} change={(url) => change({ url })} />
+          </div>
+          <label className="field">
+            请求头
+            <textarea
+              value={current.request_headers}
+              onChange={(e) => change({ request_headers: e.target.value })}
+            />
+          </label>
+          <Body
+            label="请求体"
+            value={current.request_body}
+            change={(request_body) => change({ request_body })}
+          />
+          <NumberField
+            label="响应状态码"
+            value={current.response_status}
+            min={200}
+            max={599}
+            change={(response_status) => change({ response_status: response_status! })}
+          />
+          <label className="field">
+            响应头
+            <textarea
+              value={current.response_headers}
+              onChange={(e) => change({ response_headers: e.target.value })}
+            />
+          </label>
+          <Body
+            label="响应体"
+            value={current.response_body}
+            change={(response_body) => change({ response_body })}
+          />
+          <button
+            type="button"
+            className="btn danger"
+            onClick={() => {
+              update({ exchanges: rounds.filter((_, i) => i !== selected) })
+              setSelected(Math.max(0, selected - 1))
+            }}
+          >
+            移除此轮
+          </button>
+        </>
+      )}
+    </div>
+  )
+}
+
 export function ScenarioEditor({ spec, update }: FieldSet) {
   const [active, setActive] = useState('网络')
   const tabs = ['网络']
@@ -433,6 +522,7 @@ export function ScenarioEditor({ spec, update }: FieldSet) {
   else if (spec.protocol !== 'tcp') tabs.push(spec.protocol.toUpperCase())
   else if (spec.tcp_mode === 'full') tabs.push('载荷')
   if (['http', 'tcp', 'mqtt', 'modbus'].includes(spec.protocol)) tabs.push('TCP')
+  if (spec.protocol === 'http') tabs.push('多轮')
   const tab = tabs.includes(active) ? active : '网络'
   return (
     <section className="panel editor">
@@ -442,6 +532,8 @@ export function ScenarioEditor({ spec, update }: FieldSet) {
           <NetworkFields spec={spec} update={update} />
         ) : tab === 'TCP' ? (
           <TcpFields spec={spec} update={update} />
+        ) : tab === '多轮' ? (
+          <Exchanges spec={spec} update={update} />
         ) : spec.protocol === 'http' ? (
           <HttpFields spec={spec} update={update} response={tab === '响应'} />
         ) : (
