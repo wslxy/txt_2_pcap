@@ -101,6 +101,10 @@ type OnboardingProps = { onComplete: () => void; onNavigate: (route: string) => 
 export default function Onboarding({ onComplete, onNavigate }: OnboardingProps) {
   const [step, setStep] = useState(0)
   const dialogRef = useRef<HTMLElement>(null)
+  const activeElement = document.activeElement
+  const openerRef = useRef<HTMLElement | null>(
+    activeElement instanceof HTMLElement && activeElement !== document.body ? activeElement : null,
+  )
   const current = steps[step]
   const Icon = current.icon
 
@@ -110,7 +114,10 @@ export default function Onboarding({ onComplete, onNavigate }: OnboardingProps) 
     document.body.style.overflow = 'hidden'
     return () => {
       document.body.style.overflow = previousOverflow
-      document.getElementById('open-guide')?.focus({ preventScroll: true })
+      const opener = openerRef.current || document.getElementById('open-guide')
+      window.setTimeout(() => {
+        if (opener && document.contains(opener)) opener.focus({ preventScroll: true })
+      }, 0)
     }
   }, [])
 

@@ -2,10 +2,10 @@ import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ChevronDown, Copy, Download, Folder, Pencil, Plus, Trash2 } from 'lucide-react'
-import { apiUrl, request, upload, useProjects } from './api'
+import { request, upload, useProjects } from './api'
 import { dateTime, defaults, type Project, type Scenario } from './model'
 import { NetworkFields, TextField } from './Fields'
-import { Failure, ImportFile, Loading, Modal } from './ui'
+import { Failure, ImportFile, Loading, Modal, SafeDownload } from './ui'
 
 interface Props {
   projectId: string
@@ -176,10 +176,10 @@ export default function Projects({ projectId, selectProject }: Props) {
                     <Copy />
                     复制
                   </button>
-                  <a href={apiUrl('/projects/' + p.id + '/export')} className="btn small" download>
+                  <SafeDownload href={'/projects/' + p.id + '/export'} filename={'project-' + p.id + '.zip'} className="btn small">
                     <Download />
                     导出 ZIP
-                  </a>
+                  </SafeDownload>
                   {p.id !== 'default' && (
                     <button
                       type="button"

@@ -2,9 +2,9 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, Copy, Download, Layers, Pencil, Plus, Trash2 } from 'lucide-react'
-import { apiUrl, request, upload, useTemplates } from './api'
+import { request, upload, useTemplates } from './api'
 import type { Template } from './model'
-import { Failure, ImportFile, Loading, Modal, Tabs } from './ui'
+import { Failure, ImportFile, Loading, Modal, SafeDownload, Tabs } from './ui'
 
 type Action = { type: 'copy' | 'delete'; id: string } | { type: 'import'; file: File }
 export default function Templates({ projectId }: { projectId: string }) {
@@ -109,14 +109,14 @@ export default function Templates({ projectId }: { projectId: string }) {
               >
                 <Copy />
               </button>
-              <a
+              <SafeDownload
                 className="icon-btn"
                 title="导出模板"
-                href={apiUrl('/templates/' + item.id + '/export' + query)}
-                download
+                href={'/templates/' + item.id + '/export' + query}
+                filename={'template-' + item.id + '.json'}
               >
                 <Download />
-              </a>
+              </SafeDownload>
               {!item.builtin && (
                 <>
                   <Link

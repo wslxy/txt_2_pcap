@@ -8,7 +8,7 @@ python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 
 访问 [本地页面](http://127.0.0.1:8000/) 或 [交互式 API 文档](http://127.0.0.1:8000/docs)。机器可读说明位于 `/openapi.json`。生产页面使用 `frontend/dist`，开发时 Vite 代理 `/api`。下表路径均相对 `http://127.0.0.1:8000/api`，响应中的下载 URL 已包含 `/api` 前缀。
 
-默认数据目录为 `backend/data`，可在启动前设置环境变量 `TXT2PCAP_DATA`。一个数据目录使用一个 Uvicorn 工作进程。SQLite 保存任务与项目，文件位于 `artifacts/<task_id>/`。服务重启时，仍在运行的任务会转为 `failed` 并记录 `INTERRUPTED`，批量任务可从冻结的配置重试。由于配置、HTTP 头、原始包和导出归档会保留输入明文，建议使用演示数据。
+默认数据目录为 `backend/data`，可在启动前设置环境变量 `TXT2PCAP_DATA`。一个数据目录使用一个 Uvicorn 工作进程。SQLite 保存任务与项目，文件位于 `artifacts/<task_id>/`。服务重启时，仍在运行的任务会转为 `failed` 并记录 `INTERRUPTED`，批量任务可从冻结的配置重试。由于配置、HTTP 头、原始包、上传源文件和导出归档会保留输入明文，建议使用演示数据。
 
 ## 第一次生成
 
@@ -81,6 +81,7 @@ assert len(packets) == task["packet_count"] == 9
 | POST | /jobs/validate | 与 /validate 请求相同。收完文件后 HTTP 202 返回任务，后台验证 |
 | GET | /jobs/{id} | 与 /tasks/{id} 相同。轮询时可带 compact=true，只取摘要时间线，按包读取详细字段 |
 | POST | /jobs/{id}/cancel | 请求取消单次任务。已进入发布阶段或已结束返回 409，批量任务用对应的批次接口 |
+| POST | /jobs/{id}/retry | 重新提交失败或取消的单次生成或验证任务。生成任务使用原快照，上传验证使用任务目录中的源文件摘要。成功、运行中、批量或源文件损坏时返回结构化 409 |
 | GET | /tasks | 返回任务摘要数组。可选 project_id 过滤，省略大体积的包、日志、报告、快照和批量明细 |
 | GET | /tasks/{id} | 返回任务、配置快照、日志、验证报告、包详情或批量明细 |
 | GET | /tasks/{id}/packets | 单次任务按页获取完整数据包。offset 从 0 开始，limit 为 1 至 100，默认 100。返回 total、offset、packets |
@@ -89,7 +90,7 @@ assert len(packets) == task["packet_count"] == 9
 | GET | /tasks/{id}/logs | 任务日志 |
 | GET | /tasks/{id}/files/{key} | 通过 downloads 中已登记的 URL 下载制品，单次任务可有 pcap、config、report、markdown，可转换的 PCAPNG 另有 classic，批量还可有 zip 和 manifest |
 
-后台生成与验证共用两个工作线程，最多接收 6 个未结束任务。HTTP 202 表示已受理。根据返回的 `id` 轮询 `GET /jobs/{id}?compact=true`，状态为 `queued`、`running` 或 `cancelling` 时继续等待，最终检查 `success`、`failed` 或 `cancelled`。取消在构造、验证和发布之间生效，已取消的生成任务不发布 PCAP。原有同步入口保持可用。下载时一律使用返回的 `downloads` 中的地址。
+后台生成与验证共用两个工作线程，最多接收 6 个未结束任务。失败或取消的单次任务可以调用 `POST /jobs/{id}/retry`。生成重试使用保存的 SessionSpec、种子和时间，上传验证重试使用提交时保存的 `source.pcap` 或 `source.pcapng`，每次重试前检查文件大小和 SHA-256。HTTP 202 表示已受理。根据返回的 `id` 轮询 `GET /jobs/{id}?compact=true`，状态为 `queued`、`running` 或 `cancelling` 时继续等待，最终检查 `success`、`failed` 或 `cancelled`。取消在构造、验证和发布之间生效，已取消的生成任务不发布 PCAP。原有同步入口保持可用。下载时一律使用返回的 `downloads` 中的地址。
 
 会话配置优先级从低到高依次为引擎默认值、模板、项目默认值、本次 `scenario`。省略种子和起始时间时，服务生成对应值并写入 `input_snapshot`。网络地址使用字面 IP，Host 只进入 HTTP 报文。可用字段与默认值可从 `GET /templates/http-get` 的 scenario 查看，类型和约束见 [SessionSpec、PacketSpec](../packet_engine.py)。
 

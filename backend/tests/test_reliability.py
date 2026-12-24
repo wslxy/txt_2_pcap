@@ -20,6 +20,7 @@ from backend.app.services import jobs
 from backend.app.services.batch_input import BatchJob, prepare
 from backend.app.store import Store
 from packet_engine import SessionSpec, build_packets
+from pcap_validation import validate_pcap
 
 
 @pytest.fixture
@@ -305,3 +306,78 @@ def test_inconsistent_saved_item_is_rejected_before_retry(api, field):
     result = api.post("/api/batches/" + key + "/retry")
     assert result.status_code == 422 and result.json()["code"] == "INVALID_SNAPSHOT"
     assert len(api.get("/api/tasks").json()) == 1
+
+def test_single_validation_source_persists_and_retries_with_digest(api, tmp_path):
+    source = tmp_path / "input.pcap"
+    packets = build_packets(SessionSpec(start_time=100, seed=17))
+    from packet_engine import write_pcap
+    write_pcap(source, packets)
+    queued = api.post("/api/jobs/validate", files={"file": ("input.pcap", source.read_bytes())})
+    assert queued.status_code == 202
+    original = queued.json()
+    task = finish(api, original["id"])
+    assert task["status"] == "success"
+    snapshot = task["input_snapshot"]
+    assert snapshot["source_file"] == "source.pcap"
+    assert len(snapshot["source_sha256"]) == 64
+    assert (api.app.state.store.task_dir(task["id"]) / snapshot["source_file"]).is_file()
+    api.app.state.store.update_task(task["id"], status="failed", error_code="TEST_FAILED")
+    retry = api.post(f"/api/jobs/{task['id']}/retry")
+    assert retry.status_code == 202, retry.text
+    retried = finish(api, retry.json()["id"])
+    assert retried["status"] == "success"
+    assert api.get(retried["downloads"]["pcap"]).content == source.read_bytes()
+
+
+def test_single_validation_retry_rejects_missing_or_changed_source(api, tmp_path):
+    source = tmp_path / "input.pcap"
+    from packet_engine import write_pcap
+    write_pcap(source, build_packets(SessionSpec(start_time=100, seed=18)))
+    task = finish(api, api.post("/api/jobs/validate", files={"file": ("input.pcap", source.read_bytes())}).json()["id"])
+    api.app.state.store.update_task(task["id"], status="failed", error_code="TEST_FAILED")
+    folder = api.app.state.store.task_dir(task["id"])
+    (folder / "source.pcap").write_bytes(b"changed")
+    result = api.post(f"/api/jobs/{task['id']}/retry")
+    assert result.status_code == 409 and result.json()["code"] == "SOURCE_CORRUPT"
+    (folder / "source.pcap").unlink()
+    result = api.post(f"/api/jobs/{task['id']}/retry")
+    assert result.status_code == 409 and result.json()["code"] == "SOURCE_UNAVAILABLE"
+
+
+def test_project_archive_preserves_single_validation_source_for_retry(api, tmp_path):
+    from packet_engine import write_pcap
+    source = tmp_path / "archive-input.pcap"
+    write_pcap(source, build_packets(SessionSpec(start_time=100, seed=19)))
+    task = finish(api, api.post("/api/jobs/validate", files={"file": ("input.pcap", source.read_bytes())}).json()["id"])
+    api.app.state.store.update_task(task["id"], status="failed", error_code="TEST_FAILED")
+    archive = api.get("/api/projects/default/export")
+    imported = api.post("/api/projects/import", files={"file": ("project.zip", archive.content)})
+    assert imported.status_code == 200, imported.text[:200]
+    imported_tasks = api.get("/api/tasks?project_id=" + imported.json()["id"]).json()
+    restored = next(item for item in imported_tasks if item["kind"] == "validate")
+    retry = api.post("/api/jobs/" + restored["id"] + "/retry")
+    assert retry.status_code == 202, retry.text[:200]
+    assert finish(api, retry.json()["id"])["status"] == "success"
+
+
+def test_single_retry_state_conflicts_and_generated_retry(api):
+    success = finish(api, api.post("/api/jobs", json={}).json()["id"])
+    assert api.post(f"/api/jobs/{success['id']}/retry").status_code == 409
+    failed = api.post("/api/generate", json={"scenario": {"overrides": [{"index": 5, "ack": 7}]}}).json()
+    assert failed["status"] == "failed"
+    retry = api.post(f"/api/jobs/{failed['id']}/retry")
+    assert retry.status_code == 202
+    assert finish(api, retry.json()["id"])["status"] == "failed"
+    assert api.post(f"/api/jobs/{failed['id']}/retry").status_code == 202
+
+
+def test_arp_request_relations_are_checked(api, tmp_path):
+    from scapy.layers.l2 import ARP, Ether
+    from scapy.utils import wrpcap
+    path = tmp_path / "arp.pcap"
+    wrpcap(str(path), [Ether(src="00:0c:29:aa:bb:cc", dst="ff:ff:ff:ff:ff:ff") /
+            ARP(op=1, hwsrc="00:0c:29:aa:bb:cc", hwdst="11:22:33:44:55:66",
+                psrc="192.0.2.10", pdst="192.0.2.1")])
+    report = validate_pcap(path)
+    assert not report["passed"]
+    assert any(item["field"] == "arp.request_target_mac" for item in report["checks"])

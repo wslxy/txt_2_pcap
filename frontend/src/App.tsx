@@ -54,10 +54,12 @@ export default function App() {
   const projects = useProjects()
   const health = useHealth()
   const readiness = useReadiness()
-  const online = health.isSuccess && readiness.isSuccess
+  const online = health.isSuccess && readiness.isSuccess && projects.isSuccess
   const state = health.isError
     ? '服务离线 · 点击重试'
-    : readiness.isError
+    : projects.isError
+      ? '项目接口异常 · 点击重试'
+      : readiness.isError
       ? '服务未就绪 · 点击重试'
       : online
         ? '本地服务已连接'

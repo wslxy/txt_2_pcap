@@ -29,6 +29,7 @@ MAX_ENTRIES = 4096
 FOLDERS = ("templates", "scenarios", "batch_jobs", "validation_reports", "artifacts")
 EXTENSIONS = {"pcap": ".pcap", "report": ".json", "markdown": ".md", "config": ".json",
               "zip": ".zip", "manifest": ".json", "classic": ".pcap"}
+SOURCE_NAMES = {"source.pcap", "source.pcapng"}
 
 
 class ArchivedTask(BaseModel):
@@ -54,6 +55,7 @@ class ArchivedTask(BaseModel):
     failed_count: int | None = None
     items: list[dict] = Field(default_factory=list)
     file_keys: list[str] = Field(max_length=len(EXTENSIONS))
+    source_file: str | None = None
     tshark: bool = False
 
 
@@ -73,6 +75,12 @@ def _member(task_id: str, key: str) -> str:
         raise APIError(422, "UNKNOWN_FILE", "项目包含未支持的文件类型")
     folder = "validation_reports" if key in {"report", "markdown"} else "artifacts"
     return f"{folder}/{task_id}/{key}{EXTENSIONS[key]}"
+
+
+def _source_member(task_id: str, filename: str) -> str:
+    if filename not in SOURCE_NAMES:
+        raise APIError(422, "UNKNOWN_SOURCE", "项目包含未支持的上传源文件")
+    return f"artifacts/{task_id}/{filename}"
 
 
 def _too_large() -> APIError:
@@ -106,6 +114,19 @@ def export_project(store: Store, project_id: str) -> bytes:
             task = store.get_task(task_id, include_report=False)
             folder = "batch_jobs" if task["kind"] == "batch" else "scenarios"
             task["file_keys"] = list(task["files"])
+            source_name = task.get("input_snapshot", {}).get("source_file")
+            if source_name:
+                if task["kind"] != "validate" or source_name not in SOURCE_NAMES:
+                    raise APIError(409, "SOURCE_UNAVAILABLE", "上传任务的原始文件信息无效")
+                source_path = store.task_dir(task_id) / source_name
+                if not source_path.is_file():
+                    raise APIError(409, "SOURCE_UNAVAILABLE", "上传任务的原始文件不存在，无法导出项目")
+                source_data = source_path.read_bytes()
+                snapshot = task["input_snapshot"]
+                if (len(source_data) != snapshot.get("source_size")
+                        or hashlib.sha256(source_data).hexdigest() != snapshot.get("source_sha256")):
+                    raise APIError(409, "SOURCE_CORRUPT", "上传任务原始文件摘要不匹配，无法导出项目")
+                task["source_file"] = source_name
             record = ArchivedTask.model_validate(task)
             add(f"{folder}/{task_id}.json", record.model_dump_json().encode())
             for key in record.file_keys:
@@ -113,6 +134,8 @@ def export_project(store: Store, project_id: str) -> bytes:
                 if total + path.stat().st_size > MAX_EXPANDED:
                     raise _too_large()
                 add(_member(task_id, key), path.read_bytes())
+            if record.source_file:
+                add(_source_member(task_id, record.source_file), source_data)
     if output.tell() > MAX_ARCHIVE:
         raise _too_large()
     return output.getvalue()
@@ -187,7 +210,7 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
     folder = store.task_dir(task_id)
     folder.mkdir()
     created.append(folder)
-    task = record.model_dump(exclude={"id", "file_keys"})
+    task = record.model_dump(exclude={"id", "file_keys", "source_file"})
     task.update(id=task_id, task_id=task_id, project_id=project_id, archived=True,
                 artifact_path=None, validation_report_path=None, filename=None, downloads={}, files={},
                 report=None, packets=[])
@@ -205,6 +228,13 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
         path = folder / name.get(key, key + EXTENSIONS[key])
         atomic_bytes(path, data)
         store.link_file(task, key, path.name)
+    if record.source_file:
+        source_data = archive.read(_source_member(record.id, record.source_file))
+        snapshot = task.get("input_snapshot", {})
+        if (len(source_data) != snapshot.get("source_size")
+                or hashlib.sha256(source_data).hexdigest() != snapshot.get("source_sha256")):
+            raise ValueError("归档上传源文件摘要不匹配")
+        atomic_bytes(folder / record.source_file, source_data)
     if record.kind == "batch":
         _check_batch(task, folder)
     elif "pcap" in task["files"]:

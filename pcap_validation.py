@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from ipaddress import ip_address
 import html
 import os
 import re
@@ -284,10 +285,26 @@ def _verify_frame(raw: bytes, row: dict, checks: _Checks, fragments: Fragments |
         if not checks.check(i, "arp.header", "Ethernet / IPv4", ip[:6].hex(), "检查 ARP 地址类型及长度",
                             valid=len(ip) >= 28 and ip[:6] == b"\x00\x01\x08\x00\x06\x04"):
             return None
-        checks.check(i, "arp.op", "1 / 2", _u16(ip, 6), "检查 ARP 操作码", valid=_u16(ip, 6) in (1, 2))
+        operation = _u16(ip, 6)
+        checks.check(i, "arp.op", "1 / 2", operation, "检查 ARP 操作码", valid=operation in (1, 2))
         checks.check(i, "arp.sender", raw[6:12].hex(), ip[8:14].hex(), "核对 ARP 与 Ethernet 源 MAC")
-        if _u16(ip, 6) == 2 and raw[:6] != b"\xff" * 6:
-            checks.check(i, "arp.target", raw[:6].hex(), ip[18:24].hex(), "核对 ARP 与 Ethernet 目标 MAC")
+        try:
+            sender_ip = str(ip_address(ip[14:18]))
+            target_ip = str(ip_address(ip[24:28]))
+        except ValueError:
+            sender_ip = target_ip = ""
+        checks.check(i, "arp.sender_ip", "合法 IPv4", sender_ip, "检查 ARP 发送方协议地址", valid=bool(sender_ip))
+        checks.check(i, "arp.target_ip", "合法 IPv4", target_ip, "检查 ARP 目标协议地址", valid=bool(target_ip))
+        if operation == 1:
+            checks.check(i, "arp.request_ethernet", "ff:ff:ff:ff:ff:ff", raw[:6].hex(":"),
+                         "ARP 请求通常使用广播以太网地址", valid=raw[:6] == b"\xff" * 6, level="warning")
+            checks.check(i, "arp.request_target_mac", "00:00:00:00:00:00", ip[18:24].hex(":"),
+                         "ARP 请求的目标硬件地址应为空", valid=ip[18:24] == b"\0" * 6)
+        elif operation == 2:
+            checks.check(i, "arp.reply_ethernet", raw[:6].hex(":"), ip[18:24].hex(":"),
+                         "核对 ARP 应答与 Ethernet 目标 MAC")
+            checks.check(i, "arp.reply_source", raw[6:12].hex(":"), ip[8:14].hex(":"),
+                         "核对 ARP 应答与 Ethernet 源 MAC")
         return b""
 
     ipv6 = kind == 0x86DD

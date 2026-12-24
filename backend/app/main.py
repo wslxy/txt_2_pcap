@@ -234,6 +234,10 @@ def _task_routes(api: APIRouter, store: Store, jobs: CaptureJobs) -> None:
     def cancel_job(task_id: str):
         return jobs.cancel(task_id)
 
+    @api.post("/jobs/{task_id}/retry", status_code=202)
+    def retry_job(task_id: str):
+        return jobs.retry(task_id)
+
     @api.post("/preview")
     def preview_capture(body: Scenario):
         with slots:

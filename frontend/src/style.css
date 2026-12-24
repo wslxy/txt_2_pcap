@@ -603,8 +603,17 @@ tbody tr:hover {
 }
 .metrics {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   padding: clamp(18px, 1.6vw, 26px) 0;
+}
+@media (max-width: 1100px) and (min-width: 731px) {
+  .metrics {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    row-gap: 18px;
+  }
+  .metrics > div:nth-child(4) {
+    border-left: 0;
+  }
 }
 .metrics > div {
   display: flex;

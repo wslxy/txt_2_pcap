@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import {
   AlertCircle,
   ArrowUpFromLine,
@@ -178,6 +178,55 @@ export function Downloads({ task }: { task: Task }) {
           ),
       )}
     </div>
+  )
+}
+
+export function SafeDownload({
+  href,
+  filename,
+  children,
+  className,
+  title,
+}: {
+  href: string
+  filename?: string
+  children: ReactNode
+  className?: string
+  title?: string
+}) {
+  const [error, setError] = useState<unknown>(null)
+  const [busy, setBusy] = useState(false)
+  async function download(event: MouseEvent<HTMLAnchorElement>) {
+    event.preventDefault()
+    if (busy) return
+    setError(null)
+    setBusy(true)
+    try {
+      const response = await fetch(apiUrl(href))
+      if (!response.ok) {
+        const data = await response.json().catch(() => null)
+        throw new ApiError(data?.message || '下载失败，请稍后重试。', data?.code || 'DOWNLOAD_FAILED')
+      }
+      const blob = await response.blob()
+      const objectUrl = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = objectUrl
+      link.download = filename || href.split('/').pop() || 'download'
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 0)
+    } catch (reason) {
+      setError(reason)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <>
+      <a className={className} href={apiUrl(href)} title={title} onClick={download} aria-disabled={busy}>
+        {children}
+      </a>
+      {error && <span role="alert" className="download-error">{error instanceof Error ? error.message : String(error)}</span>}
+    </>
   )
 }
 

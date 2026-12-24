@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, Download, ListChecks, Pause, Play, RotateCw, Square } from 'lucide-react'
-import { apiUrl, request, useTasks, useTemplateSummaries } from './api'
+import { request, useTasks, useTemplateSummaries } from './api'
 import { dateTime, type Packet, type Report, type Task } from './model'
 import Timeline from './Timeline'
-import { Downloads, Failure, ImportFile, Loading, Status, Tabs } from './ui'
+import { Downloads, Failure, ImportFile, Loading, SafeDownload, Status, Tabs } from './ui'
 
 const examples = {
   CSV: 'template_id,client_ip,server_ip,url,response_status,response_body,seed\nhttp-get,192.0.2.10,203.0.113.10,/welcome,200,你好,12\nhttp-404,192.0.2.11,203.0.113.10,/missing,404,未找到页面,13',
@@ -68,10 +68,10 @@ function BatchCapture({ url, line, close }: { url: string; line: number; close: 
       <header className="page-header">
         <h3>输入行 {line} 的数据包</h3>
         <div className="row">
-          <a className="btn small primary" href={apiUrl(url + '/pcap')} download>
+          <SafeDownload className="btn small primary" href={url + '/pcap'}>
             <Download />
             下载 PCAP
-          </a>
+          </SafeDownload>
           <button className="btn small" onClick={close}>
             收起详情
           </button>
@@ -87,7 +87,9 @@ function BatchCapture({ url, line, close }: { url: string; line: number; close: 
 function Items({ items, taskId }: { items: Item[]; taskId?: string }) {
   const [failedOnly, setFailedOnly] = useState(false)
   const [selected, setSelected] = useState<Item>()
-  const rows = failedOnly ? items.filter((i) => i.error || i.checks?.warning) : items
+  const rows = failedOnly
+    ? items.filter((i) => i.status === 'failed' || i.status === 'skipped' || i.error || i.checks?.warning)
+    : items
   return (
     <div className="stack">
       <label className="check-row">
@@ -103,14 +105,15 @@ function Items({ items, taskId }: { items: Item[]; taskId?: string }) {
       </label>
       <div className="table-wrap batch-table">
         <table>
+          <caption className="sr-only">批量逐行结果</caption>
           <thead>
             <tr>
-              <th>输入行</th>
-              <th>协议</th>
-              <th>种子</th>
-              <th>包数</th>
-              <th>状态</th>
-              <th>文件或说明</th>
+              <th scope="col">输入行</th>
+              <th scope="col">协议</th>
+              <th scope="col">种子</th>
+              <th scope="col">包数</th>
+              <th scope="col">状态</th>
+              <th scope="col">文件或说明</th>
             </tr>
           </thead>
           <tbody>
@@ -350,7 +353,12 @@ function BatchForm({ projectId }: { projectId: string }) {
       try {
         load(new TextDecoder('utf-8', { fatal: true }).decode(data))
       } catch {
-        load(new TextDecoder('gb18030', { fatal: true }).decode(data))
+        try {
+          load(new TextDecoder('gb18030', { fatal: true }).decode(data))
+        } catch {
+          load(new TextDecoder('iso-8859-1').decode(data))
+          setFileError('文件不是 UTF-8 或 GB18030，已按 Latin-1 读取。请核对中文字段后再预览。')
+        }
       }
     } catch (error) {
       setFileError(error instanceof Error ? error.message : '无法读取文件')

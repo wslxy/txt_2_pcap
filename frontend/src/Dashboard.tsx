@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   CircleCheck,
   CircleX,
+  TriangleAlert,
   Download,
   File,
   Files,
@@ -15,10 +16,10 @@ import {
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react'
-import { apiUrl, request, useProjects, useTasks, useTemplateSummaries } from './api'
+import { request, useProjects, useTasks, useTemplateSummaries } from './api'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { dateTime, kindNames, statusNames, type Task } from './model'
-import { Failure, Loading, Modal, Status, Tabs } from './ui'
+import { Failure, Loading, Modal, SafeDownload, Status, Tabs } from './ui'
 
 const actions = [
   ['/builder', SlidersHorizontal, '手动构造', '按协议字段逐步构造报文，生成自定义 PCAP'],
@@ -35,14 +36,15 @@ function TaskRows({ tasks }: { tasks: Task[] }) {
   return (
     <div className="table-wrap">
       <table className="task-table">
+        <caption className="sr-only">任务列表</caption>
         <thead>
           <tr>
-            <th>任务名称</th>
-            <th>类型</th>
-            <th>状态</th>
-            <th>数据包</th>
-            <th>创建时间</th>
-            <th>下载</th>
+            <th scope="col">任务名称</th>
+            <th scope="col">类型</th>
+            <th scope="col">状态</th>
+            <th scope="col">数据包</th>
+            <th scope="col">创建时间</th>
+            <th scope="col">下载</th>
           </tr>
         </thead>
         <tbody>
@@ -74,10 +76,10 @@ function TaskRows({ tasks }: { tasks: Task[] }) {
                 <td>{dateTime(task.started_at)}</td>
                 <td>
                   {file ? (
-                    <a className="link" href={apiUrl(file)} download title={task.filename || task.name}>
+                    <SafeDownload className="link" href={file} filename={task.filename || task.name} title={task.filename || task.name}>
                       <Download />
                       {task.downloads.pcap ? '下载' : task.downloads.zip ? 'ZIP' : '报告'}
-                    </a>
+                    </SafeDownload>
                   ) : (
                     '—'
                   )}
@@ -296,7 +298,9 @@ export function Dashboard({
     ['项目', projects.data?.length, Folder],
     ['模板', templates.data?.length, Layers],
     ['成功任务', tasks.data?.filter((task) => task.status === 'success').length, CircleCheck],
+    ['部分完成', tasks.data?.filter((task) => task.status === 'partial').length, TriangleAlert],
     ['失败任务', tasks.data?.filter((task) => task.status === 'failed').length, CircleX],
+    ['已取消', tasks.data?.filter((task) => task.status === 'cancelled').length, CircleX],
   ] as const
   return (
     <div className="page dashboard">
@@ -338,12 +342,13 @@ export function Dashboard({
           </footer>
         )}
       </div>
-      {(projects.isError || templates.isError) && (
+      {(projects.isError || templates.isError || tasks.isError) && (
         <Failure
-          error={projects.error || templates.error}
+          error={projects.error || templates.error || tasks.error}
           retry={() => {
             projects.refetch()
             templates.refetch()
+            tasks.refetch()
           }}
         />
       )}

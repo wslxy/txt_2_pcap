@@ -23,6 +23,13 @@ export default function TaskView({ projectId, selectProject }: Props) {
     mutationFn: () => request('/jobs/' + encodeURIComponent(id!) + '/cancel', { method: 'POST' }),
     onSettled: () => detail.refetch(),
   })
+  const retry = useMutation({
+    mutationFn: () => request<TaskDetail>('/jobs/' + encodeURIComponent(id!) + '/retry', { method: 'POST' }),
+    onSuccess: (next) => {
+      detail.refetch()
+      window.location.hash = '#/tasks/' + next.id
+    },
+  })
   const task = detail.data
   if (detail.isPending) return <Loading />
   if (!task) return <Failure error={detail.error} retry={detail.refetch} />
@@ -48,6 +55,11 @@ export default function TaskView({ projectId, selectProject }: Props) {
                 onClick={() => cancel.mutate()}
               >
                 取消任务
+              </button>
+            )}
+            {!['success', 'queued', 'running', 'cancelling'].includes(task.status) && (
+              <button className="btn small" disabled={retry.isPending} onClick={() => retry.mutate()}>
+                重试任务
               </button>
             )}
           </div>
@@ -78,6 +90,7 @@ export default function TaskView({ projectId, selectProject }: Props) {
           </div>
           {task.error_message && <Failure error={task.error_message} />}
           <Failure error={cancel.error} />
+          <Failure error={retry.error} />
           <Downloads task={task} />
           <details className="disclosure">
             <summary>

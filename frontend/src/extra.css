@@ -133,6 +133,17 @@
   font-size: 15px;
   overflow-wrap: anywhere;
 }
+.filter-copy-value {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 9px 10px;
+  background: #fff;
+}
+.download-error {
+  color: var(--danger, #b42318);
+  font-size: 12px;
+}
 .sequence {
   background: #f7f8fa;
   padding: 18px clamp(14px, 3.6vw, 70px);

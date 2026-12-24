@@ -556,6 +556,8 @@ function Filter() {
       ) : (
         <>
           <Result values={[['显示过滤器', expression]]} />
+          <label className="field sr-only" htmlFor="generated-filter">可复制的过滤器文本</label>
+          <input id="generated-filter" className="mono filter-copy-value" value={expression} readOnly aria-label="可复制的 Wireshark 过滤器" />
           <div className="row">
             <button
               className="btn"
@@ -570,7 +572,7 @@ function Filter() {
             >
               {copied === expression ? '已复制' : '复制过滤器'}
             </button>
-            {copied === 'error' && '可选中上方表达式手动复制'}
+            {copied === 'error' && <span className="muted">剪贴板不可用，请选中上方文本后复制。</span>}
           </div>
         </>
       )}

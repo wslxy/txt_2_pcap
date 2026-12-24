@@ -4,7 +4,7 @@
 
 | 环境 | 内容 | 产物 |
 |---|---|---|
-| Ubuntu，Python 3.11、3.12、3.13 和 Windows，Python 3.13 | 安装 Python 开发依赖并执行 pip check，Node.js 22 安装锁定依赖，Python 编译、pytest、CLI 严格编码冒烟、TypeScript 类型检查、Vite 生产构建 | 每个环境独立的 reports 归档，包含 pytest.xml |
+| Ubuntu，Python 3.11、3.12、3.13 和 Windows，Python 3.13 | 安装 Python 开发依赖并执行 pip check，Node.js 22 安装锁定依赖，Python 编译、pytest、CLI 严格编码冒烟、TypeScript 类型检查、Vite 生产构建 | 每个环境独立的 reports 归档，包含 `.test-tmp/pytest.xml` |
 | 上述 Ubuntu Python 3.13 环境 | 额外安装 Chromium，连接隔离的本机 Uvicorn 执行 Playwright，成功后构建发布包 | 浏览器 JUnit XML、失败时的截图，成功时另有 studio-bundle |
 
 缺少 TShark 时，两条依赖真实工具的测试可跳过。Scapy 验证、模拟外部差异检查和构建仍会执行。对照结果应以实际安装 TShark 的验收记录为准。
@@ -19,7 +19,8 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip check
 npm --prefix frontend ci
 .\.venv\Scripts\python.exe -m compileall -q backend/app backend/batches.py capture_formats.py ipv4_reassembly.py packet_engine.py pcap_validation.py tshark_fields.py txt_2_pcap.py
-.\.venv\Scripts\python.exe -m pytest -q --tb=short --junitxml=pytest.xml
+python -c "from pathlib import Path; Path('.test-tmp').mkdir(exist_ok=True)"
+.\.venv\Scripts\python.exe -m pytest -q --tb=short --junitxml=.test-tmp/pytest.xml
 .\.venv\Scripts\python.exe txt_2_pcap.py examples/http.csv smoke.pcap --seed 42 --start-time 1700000000 --strict-encoding
 npm --prefix frontend run build
 Push-Location frontend
@@ -32,7 +33,7 @@ Linux 和 macOS 使用 .venv/bin/python，进入 frontend 安装 Chromium 后回
 
 ## 核对打包结果
 
-在干净的 Git 工作区用刚刚通过测试的版本和 frontend/dist 运行以下命令。
+在干净的 Git 工作区用刚刚通过测试的版本和 frontend/dist 运行以下命令。测试报告放在被 Git 忽略的 `.test-tmp` 目录中，避免打包前留下未跟踪的 `pytest.xml`。
 
 ~~~powershell
 .\.venv\Scripts\python.exe scripts/package_studio.py
