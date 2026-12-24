@@ -1,0 +1,89 @@
+import { useQuery } from '@tanstack/react-query'
+import { Link, Navigate, useParams } from 'react-router-dom'
+import { ArrowLeft, ChevronDown, SlidersHorizontal } from 'lucide-react'
+import { request } from './api'
+import { dateTime, kindNames, type TaskDetail } from './model'
+import { Downloads, Failure, Loading, Status } from './ui'
+import Timeline from './Timeline'
+
+interface Props {
+  projectId: string
+  selectProject: (id: string) => void
+}
+export default function TaskView({ projectId, selectProject }: Props) {
+  const { id } = useParams()
+  const detail = useQuery({
+    queryKey: ['task', id],
+    queryFn: () => request<TaskDetail>('/tasks/' + encodeURIComponent(id!)),
+    refetchInterval: (query) =>
+      ['queued', 'running', 'cancelling'].includes(query.state.data?.status || '') ? 2000 : false,
+  })
+  const task = detail.data
+  if (detail.isPending) return <Loading />
+  if (!task) return <Failure error={detail.error} retry={detail.refetch} />
+  if (task.kind === 'batch') return <Navigate replace to={'/batch/' + task.id} />
+  return (
+    <div className="page task-detail">
+      <header className="page-header">
+        <h1>任务详情</h1>
+        <Link className="link" to="/tasks">
+          <ArrowLeft />
+          返回任务中心
+        </Link>
+      </header>
+      <section className="panel">
+        <div className="panel-header">
+          <div className="row">
+            <h2>{task.name}</h2>
+            <Status value={task.status} />
+          </div>
+          {task.project_id !== projectId ? (
+            <button type="button" className="btn small" onClick={() => selectProject(task.project_id)}>
+              切换到所属项目
+            </button>
+          ) : (
+            task.kind === 'generate' && (
+              <Link
+                className="btn small"
+                to="/builder"
+                state={{ scenario: task.input_snapshot, name: task.name }}
+              >
+                <SlidersHorizontal />
+                载入构造器
+              </Link>
+            )
+          )}
+        </div>
+        <div className="panel-body stack">
+          <div className="row muted">
+            <span>{kindNames[task.kind]}</span>
+            <span>{dateTime(task.started_at)}</span>
+            <span>引擎 {task.engine_version}</span>
+            <span>Scapy {task.scapy_version}</span>
+            {task.random_seed != null && <span>随机种子 {task.random_seed}</span>}
+          </div>
+          {task.error_message && <Failure error={task.error_message} />}
+          <Downloads task={task} />
+          <details className="disclosure">
+            <summary>
+              任务日志和配置快照
+              <ChevronDown />
+            </summary>
+            <div className="panel-body stack">
+              <div className="mono">{task.id}</div>
+              {task.logs.map((log, i) => (
+                <div key={i}>
+                  <span className="muted">{dateTime(log.time)}</span>　{log.message}
+                </div>
+              ))}
+              <pre>{JSON.stringify(task.input_snapshot, null, 2)}</pre>
+            </div>
+          </details>
+        </div>
+      </section>
+      {task.report && (
+        <Timeline packets={task.packets} report={task.report} showReport={task.kind === 'validate'} />
+      )}
+    </div>
+  )
+}

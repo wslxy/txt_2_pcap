@@ -1,0 +1,5 @@
+{
+  "client_ip": ["192.0.2.10", "192.0.2.11"],
+  "method": ["GET", "POST"],
+  "response_status": [200, 404]
+}

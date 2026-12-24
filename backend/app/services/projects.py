@@ -1,0 +1,260 @@
+"""Portable, project-scoped archives with regenerated local IDs and download links."""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import shutil
+import tempfile
+import zlib
+from pathlib import Path
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+
+from pydantic import BaseModel, Field
+
+from packet_engine import SessionSpec
+from pcap_validation import report_markdown, validate_pcap
+
+from ..schemas import Name, Project, TaskLog
+from ..store import ACTIVE, APIError, Store, atomic_bytes, encode, new_id, now, project_record
+from ..templates import custom_template, make_template
+
+MAX_ARCHIVE = 64 * 1024 * 1024
+MAX_EXPANDED = 128 * 1024 * 1024
+MAX_ENTRIES = 4096
+FOLDERS = ("templates", "scenarios", "batch_jobs", "validation_reports", "artifacts")
+EXTENSIONS = {"pcap": ".pcap", "report": ".json", "markdown": ".md", "config": ".json",
+              "zip": ".zip", "manifest": ".json"}
+
+
+class ArchivedTask(BaseModel):
+    id: str = Field(pattern="^[a-f0-9]{32}$")
+    name: Name
+    kind: str = Field(pattern="^(generate|validate|batch)$")
+    status: str = Field(pattern="^(success|partial|failed|cancelled)$")
+    protocol: Name
+    input_snapshot: dict
+    random_seed: int | None
+    template_id: Name | None
+    engine_version: Name
+    scapy_version: Name
+    started_at: Name
+    finished_at: Name | None
+    logs: list[TaskLog]
+    error_code: str | None = None
+    error_message: str | None = None
+    packet_count: int = Field(ge=0)
+    total: int | None = None
+    completed: int | None = None
+    succeeded: int | None = None
+    failed_count: int | None = None
+    items: list[dict] = Field(default_factory=list)
+    file_keys: list[str] = Field(max_length=len(EXTENSIONS))
+    tshark: bool = False
+
+
+def copy_project(store: Store, project_id: str) -> dict:
+    project = project_record(store.get_project(project_id))
+    project["name"] = project["name"][:115] + " 副本"
+    templates = []
+    for item in store.list_templates(project_id):
+        if not item["builtin"]:
+            templates.append({**item, "id": new_id(), "project_id": project["id"]})
+    store.import_records(project, templates, [])
+    return project
+
+
+def _member(task_id: str, key: str) -> str:
+    if key not in EXTENSIONS:
+        raise APIError(422, "UNKNOWN_FILE", "项目包含未支持的文件类型")
+    folder = "validation_reports" if key in {"report", "markdown"} else "artifacts"
+    return f"{folder}/{task_id}/{key}{EXTENSIONS[key]}"
+
+
+def _too_large() -> APIError:
+    return APIError(413, "ARCHIVE_TOO_LARGE", "项目压缩包上限 64 MiB，展开上限 128 MiB，最多 4096 个条目")
+
+
+def export_project(store: Store, project_id: str) -> bytes:
+    output = io.BytesIO()
+    project = store.get_project(project_id)
+    project["format_version"] = 1
+    tasks = store.list_tasks(project_id)
+    if any(task["status"] in ACTIVE for task in tasks):
+        raise APIError(409, "PROJECT_BUSY", "请在任务结束后再导出项目")
+    total = 0
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+        def add(name: str, data: bytes) -> None:
+            nonlocal total
+            total += len(data)
+            if total > MAX_EXPANDED or len(archive.filelist) >= MAX_ENTRIES:
+                raise _too_large()
+            archive.writestr(name, data)
+
+        add("project.json", encode(project).encode())
+        for folder in FOLDERS:
+            add(folder + "/", b"")
+        for template in store.list_templates(project_id):
+            if not template["builtin"]:
+                add(f"templates/{template['id']}.json", encode(template).encode())
+        for summary in reversed(tasks):
+            task_id = summary["id"]
+            task = store.get_task(task_id, include_report=False)
+            folder = "batch_jobs" if task["kind"] == "batch" else "scenarios"
+            task["file_keys"] = list(task["files"])
+            record = ArchivedTask.model_validate(task)
+            add(f"{folder}/{task_id}.json", record.model_dump_json().encode())
+            for key in record.file_keys:
+                path = store.download_path(task, key)
+                if total + path.stat().st_size > MAX_EXPANDED:
+                    raise _too_large()
+                add(_member(task_id, key), path.read_bytes())
+    if output.tell() > MAX_ARCHIVE:
+        raise _too_large()
+    return output.getvalue()
+
+
+def _check_archive(archive: ZipFile) -> None:
+    entries = archive.infolist()
+    if len(entries) > MAX_ENTRIES or sum(entry.file_size for entry in entries) > MAX_EXPANDED:
+        raise _too_large()
+    names = set()
+    for entry in entries:
+        name = entry.filename
+        if (entry.flag_bits & 1 or name in names or "\\" in name or ":" in name
+                or any(part in {"", ".", ".."} for part in name.removesuffix("/").split("/"))):
+            raise APIError(422, "UNSAFE_ARCHIVE", "压缩包存在重复、加密或不安全的文件条目")
+        names.add(name)
+
+
+def _json(archive: ZipFile, name: str) -> dict:
+    result = json.loads(archive.read(name))
+    if not isinstance(result, dict):
+        raise ValueError("项目文件必须是 JSON 对象")
+    return result
+
+
+def _check_batch(task: dict, folder: Path) -> None:
+    from backend.batches import restore_job
+
+    _, rows = restore_job(task)
+    if "zip" not in task["files"]:
+        if task["status"] != "failed":
+            raise ValueError("批量任务缺少 ZIP")
+        return
+    manifest = json.loads((folder / task["files"]["manifest"]).read_bytes())
+    with ZipFile(folder / task["files"]["zip"]) as archive:
+        _check_archive(archive)
+        if (manifest != _json(archive, "manifest.json") or manifest["items"] != task["items"]
+                or task["status"] != manifest["status"] or len(task["items"]) != len(rows)):
+            raise ValueError("批量清单与归档任务不一致")
+        seen = set()
+        with tempfile.TemporaryDirectory(dir=folder) as temp:
+            capture = Path(temp) / "check.pcap"
+            for index, (row, item) in enumerate(zip(rows, task["items"]), 1):
+                if item["index"] != index or item["line"] != row.line:
+                    raise ValueError("批量记录顺序无效")
+                if item["status"] != "success":
+                    if task["status"] == "success":
+                        raise ValueError("成功任务包含失败记录")
+                    continue
+                name = item["file"]
+                if (not name.startswith("success/") or not name.endswith(".pcap") or name in seen
+                        or not row.scenario or row.error):
+                    raise ValueError("批量制品与配置不一致")
+                seen.add(name)
+                capture.write_bytes(archive.read(name))
+                report = validate_pcap(capture, expected=row.scenario)
+                if not report["passed"] or report["packet_count"] != item["packet_count"]:
+                    raise ValueError("导入的批量制品未通过重新校验")
+    task["filename"] = task["files"]["zip"]
+
+
+def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_id: str,
+                  templates: dict, created: list[Path]) -> dict:
+    task_id = new_id()
+    folder = store.task_dir(task_id)
+    folder.mkdir()
+    created.append(folder)
+    task = record.model_dump(exclude={"id", "file_keys"})
+    task.update(id=task_id, task_id=task_id, project_id=project_id, archived=True,
+                artifact_path=None, validation_report_path=None, filename=None, downloads={}, files={},
+                report=None, packets=[])
+    task["template_id"] = templates.get(record.template_id, record.template_id)
+    task["logs"].append({"time": now(), "message": "从项目归档恢复"})
+    if len(record.file_keys) != len(set(record.file_keys)):
+        raise ValueError("归档制品名称重复")
+    for key in record.file_keys:
+        data = archive.read(_member(record.id, key))
+        if key == "config" and json.loads(data) != record.input_snapshot:
+            raise ValueError("配置文件与任务快照不一致")
+        name = {"pcap": f"capture-{task_id[:8]}.pcap", "zip": "batch.zip", "markdown": "report.md"}
+        path = folder / name.get(key, key + EXTENSIONS[key])
+        atomic_bytes(path, data)
+        store.link_file(task, key, path.name)
+    if record.kind == "batch":
+        _check_batch(task, folder)
+    elif "pcap" in task["files"]:
+        path = folder / task["files"]["pcap"]
+        expected = SessionSpec.model_validate(record.input_snapshot) if record.kind == "generate" else None
+        report = validate_pcap(path, expected=expected)
+        if record.status == "success" and not report["passed"]:
+            raise ValueError("导入制品重新校验失败")
+        store.save_json(task_id, "report.json", report)
+        atomic_bytes(folder / "report.md", report_markdown(report).encode())
+        store.link_file(task, "report", "report.json")
+        store.link_file(task, "markdown", "report.md")
+        task.update(packet_count=report["packet_count"],
+                    validation_status=report["status"], filename=path.name)
+    elif record.status == "success":
+        raise ValueError("成功任务缺少 PCAP 文件")
+    elif "report" in task["files"]:
+        report = _json(archive, _member(record.id, "report"))
+        if (report.get("passed") is not False or not isinstance(report.get("packets"), list)
+                or not isinstance(report.get("checks"), list) or not isinstance(report.get("counts"), dict)):
+            raise ValueError("归档失败报告格式错误")
+        task.update(validation_status="failed")
+    return task
+
+
+def import_project(store: Store, data: bytes) -> dict:
+    store.initialize()
+    created = []
+    committed = False
+    try:
+        with ZipFile(io.BytesIO(data)) as archive:
+            _check_archive(archive)
+            values = _json(archive, "project.json")
+            if values.get("format_version") != 1:
+                raise ValueError("不支持此项目归档版本")
+            fields = {key: val for key, val in values.items() if key in Project.model_fields}
+            project = project_record(Project.model_validate(fields).model_dump(mode="json"))
+            templates, tasks, remap = [], [], {}
+            for name in archive.namelist():
+                match = re.fullmatch(r"templates/([a-f0-9]{32})\.json", name)
+                if match:
+                    source = _json(archive, name)
+                    version = source.get("version", "1.0")
+                    if not re.fullmatch(r"1\.[0-9]{1,10}", version):
+                        raise ValueError("模板版本无效")
+                    template = make_template(custom_template(source, project["id"]), workspace=store.root,
+                                             version=version)
+                    templates.append(template)
+                    remap[match[1]] = template["id"]
+            for name in archive.namelist():
+                if re.fullmatch(r"(scenarios|batch_jobs)/[a-f0-9]{32}\.json", name):
+                    record = ArchivedTask.model_validate(_json(archive, name))
+                    if not name.endswith(f"/{record.id}.json"):
+                        raise ValueError("任务标识和文件名不匹配")
+                    tasks.append(_restore_task(archive, store, record, project["id"], remap, created))
+        store.import_records(project, templates, tasks)
+        committed = True
+        return project
+    except (BadZipFile, zlib.error, KeyError, ValueError, TypeError, AttributeError,
+            NotImplementedError, RecursionError, EOFError) as exc:
+        raise APIError(422, "INVALID_ARCHIVE", "项目归档无效、缺失文件或重新验证失败") from exc
+    finally:
+        if not committed:
+            for folder in created:
+                shutil.rmtree(folder, ignore_errors=True)

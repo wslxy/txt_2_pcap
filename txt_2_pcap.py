@@ -1,181 +1,204 @@
-from scapy.layers.l2 import Ether  # 显式导入Ether层
-from scapy.layers.inet import IP, TCP
-from scapy.all import *
+"""Convert HTTP request/response records in CSV to a verified Ethernet PCAP."""
+from __future__ import annotations
+
+import argparse
 import csv
+import ipaddress
+import math
 import random
+import sys
+import tempfile
 import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator, Sequence
+
+from packet_engine import (
+    MAX_PACKETS,
+    MAX_PAYLOAD,
+    SessionSpec,
+    build_http_layer,
+    build_packets,
+    calculate_tcp_length,
+    parse_host,
+    write_pcap,
+)
+from pcap_validation import validate_pcap
+
+__all__ = [
+    "NetworkConfig", "build_http_layer", "calculate_tcp_length", "csv_to_pcap",
+    "generate_tcp_stream", "parse_host", "detect_encoding", "build_parser", "main",
+]
+DEFAULT_CLIENT_IP = "192.168.1.100"
+DEFAULT_CLIENT_MAC = "00:0c:29:aa:bb:cc"
+DEFAULT_SERVER_MAC = "00:0c:29:dd:ee:ff"
+csv.field_size_limit(max(csv.field_size_limit(), MAX_PAYLOAD))
 
 
-# ================= 配置 =================
-CLIENT_IP = "192.168.1.100"
-CLIENT_MAC = "00:0c:29:aa:bb:cc"
-SERVER_MAC = "00:0c:29:dd:ee:ff"
-GATEWAY_MAC = "00:50:56:ab:cd:ef"
+@dataclass(frozen=True)
+class NetworkConfig:
+    client_ip: str = DEFAULT_CLIENT_IP
+    client_mac: str = DEFAULT_CLIENT_MAC
+    server_mac: str = DEFAULT_SERVER_MAC
+    ttl: int = 64
+    default_port: int = 80
+    interval: float = 0.1
+    server_ip: str | None = None
+
+    def validate(self) -> None:
+        if not math.isfinite(self.interval) or self.interval < 0:
+            raise ValueError("interval must be finite and non-negative")
+        # Validate defaults even for a CSV with no usable rows.
+        server = self.server_ip or ("2001:db8::1" if ":" in self.client_ip else "203.0.113.10")
+        SessionSpec(**self.network(server, self.default_port))
+
+    def network(self, server: str, port: int) -> dict:
+        return dict(
+            client_ip=self.client_ip, server_ip=server, server_port=port,
+            client_mac=self.client_mac, server_mac=self.server_mac,
+            ttl=self.ttl, interval=self.interval,
+        )
 
 
-# ================= 协议构造工具 =================
-def calculate_tcp_length(payload):
-    """精确计算TCP载荷字节长度（含换行符）"""
-    return len(payload.encode('utf-8'))
+def generate_tcp_stream(
+    req_header: str, req_body: str, resp_header: str, resp_body: str, *,
+    config: NetworkConfig | None = None, rng: random.Random | None = None,
+    timestamp: float | None = None,
+) -> list:
+    """Use the shared HTTP engine. Never resolve an untrusted Host over DNS."""
+    config = config or NetworkConfig()
+    config.validate()
+    host, port = parse_host(req_header, config.default_port)
+    try:
+        server = str(ipaddress.ip_address(config.server_ip or host))
+    except ValueError as exc:
+        raise ValueError("Host is a domain name. Supply --server-ip for offline conversion") from exc
+    if not resp_header.strip():
+        raise ValueError("HTTP response headers cannot be empty")
+    spec = SessionSpec(
+        **config.network(server, port),
+        request_headers=req_header, request_body=req_body,
+        response_headers=resp_header, response_body=resp_body,
+        auto_content_length=False, start_time=timestamp,
+    )
+    return build_packets(spec, rng=rng)
 
 
-def build_http_layer(header, body):
-    """构造符合RFC标准的HTTP载荷"""
-    return header.strip() + "\r\n\r\n" + body.strip()
-
-
-# ================= TCP流生成核心逻辑 =================
-def generate_tcp_stream(req_header, req_body, resp_header, resp_body):
-    packets = []
-    timestamp = time.time()  # 统一时间基准
-
-    # 解析目标服务器信息
-    host_line = [line for line in req_header.splitlines() if "Host:" in line][0]
-    host = host_line.split("Host: ")[1].strip()
-    dst_ip = host.split(":")[0] if ":" in host else host
-    dst_port = int(host.split(":")[1]) if ":" in host else 80
-
-    # 生成随机TCP参数
-    src_port = random.randint(1024, 65535)
-    client_isn = random.getrandbits(32)
-    server_isn = random.getrandbits(32)
-
-    # ===== 三次握手 =====
-    # 客户端SYN
-    syn = Ether(src=CLIENT_MAC, dst=GATEWAY_MAC) / \
-          IP(src=CLIENT_IP, dst=dst_ip, ttl=64) / \
-          TCP(sport=src_port, dport=dst_port, flags="S", seq=client_isn)
-    syn.time = timestamp
-    packets.append(syn)
-    timestamp += 0.1  # 100ms间隔
-
-    # 服务器SYN-ACK
-    syn_ack = Ether(src=SERVER_MAC, dst=GATEWAY_MAC) / \
-              IP(src=dst_ip, dst=CLIENT_IP, ttl=64) / \
-              TCP(sport=dst_port, dport=src_port, flags="SA", seq=server_isn, ack=client_isn + 1)
-    syn_ack.time = timestamp
-    packets.append(syn_ack)
-    timestamp += 0.1
-
-    # 客户端ACK
-    ack = Ether(src=CLIENT_MAC, dst=GATEWAY_MAC) / \
-          IP(src=CLIENT_IP, dst=dst_ip, ttl=64) / \
-          TCP(sport=src_port, dport=dst_port, flags="A", seq=client_isn + 1, ack=server_isn + 1)
-    ack.time = timestamp
-    packets.append(ack)
-    timestamp += 0.1
-
-    # ===== HTTP请求 =====
-    http_req = build_http_layer(req_header, req_body)
-    req_pkt = Ether(src=CLIENT_MAC, dst=GATEWAY_MAC) / \
-              IP(src=CLIENT_IP, dst=dst_ip, ttl=64) / \
-              TCP(sport=src_port, dport=dst_port, flags="PA",
-                  seq=client_isn + 1,
-                  ack=server_isn + 1) / \
-              Raw(load=http_req.encode('utf-8'))
-    req_pkt.time = timestamp
-    packets.append(req_pkt)
-    timestamp += 0.1
-
-    # ===== 服务器ACK请求 =====
-    server_ack = Ether(src=SERVER_MAC, dst=GATEWAY_MAC) / \
-                 IP(src=dst_ip, dst=CLIENT_IP, ttl=64) / \
-                 TCP(sport=dst_port, dport=src_port, flags="A",
-                     seq=server_isn + 1,
-                     ack=client_isn + 1 + calculate_tcp_length(http_req))
-    server_ack.time = timestamp
-    packets.append(server_ack)
-    timestamp += 0.1
-
-    # ===== HTTP响应 =====
-    http_resp = build_http_layer(resp_header, resp_body)
-    resp_pkt = Ether(src=SERVER_MAC, dst=GATEWAY_MAC) / \
-               IP(src=dst_ip, dst=CLIENT_IP, ttl=64) / \
-               TCP(sport=dst_port, dport=src_port, flags="PA",
-                   seq=server_isn + 1,
-                   ack=client_isn + 1 + calculate_tcp_length(http_req)) / \
-               Raw(load=http_resp.encode('utf-8'))
-    resp_pkt.time = timestamp
-    packets.append(resp_pkt)
-    timestamp += 0.1
-
-    # ===== 四次挥手 =====
-    # 客户端FIN-ACK
-    fin = Ether(src=CLIENT_MAC, dst=GATEWAY_MAC) / \
-          IP(src=CLIENT_IP, dst=dst_ip, ttl=64) / \
-          TCP(sport=src_port, dport=dst_port, flags="FA",
-              seq=client_isn + 1 + calculate_tcp_length(http_req),
-              ack=server_isn + 1 + calculate_tcp_length(http_resp))
-    fin.time = timestamp
-    packets.append(fin)
-    timestamp += 0.1
-
-    # 服务器FIN-ACK
-    fin_ack = Ether(src=SERVER_MAC, dst=GATEWAY_MAC) / \
-              IP(src=dst_ip, dst=CLIENT_IP, ttl=64) / \
-              TCP(sport=dst_port, dport=src_port, flags="FA",
-                  seq=server_isn + 1 + calculate_tcp_length(http_resp),
-                  ack=client_isn + 1 + calculate_tcp_length(http_req) + 1)
-    fin_ack.time = timestamp
-    packets.append(fin_ack)
-    timestamp += 0.1
-
-    # 客户端最后ACK
-    last_ack = Ether(src=CLIENT_MAC, dst=GATEWAY_MAC) / \
-               IP(src=CLIENT_IP, dst=dst_ip, ttl=64) / \
-               TCP(sport=src_port, dport=dst_port, flags="A",
-                   seq=client_isn + 1 + calculate_tcp_length(http_req) + 1,
-                   ack=server_isn + 1 + calculate_tcp_length(http_resp) + 1)
-    last_ack.time = timestamp
-    packets.append(last_ack)
-
-    return packets
-
-
-# ================= CSV处理 =================
-def csv_to_pcap(input_csv, output_pcap):
-    all_packets = []
-
-    # 自动检测编码（需提前安装chardet）
-    with open(input_csv, 'rb') as f:
-        raw_data = f.read(1024)  # 仅读取部分内容检测编码
-        encoding = 'utf-8'  # 默认编码
-
-        # 简单编码探测逻辑
+def detect_encoding(path: str | Path) -> str:
+    """Validate complete text, including a possible multibyte character at a chunk boundary."""
+    for encoding in ("utf-8-sig", "gb18030"):
         try:
-            raw_data.decode('utf-8')
-            encoding = 'utf-8'
+            with open(path, encoding=encoding) as source:
+                while source.read(64 * 1024):
+                    pass
+            return encoding
         except UnicodeDecodeError:
-            try:
-                raw_data.decode('gbk')
-                encoding = 'gbk'
-            except:
-                encoding = 'latin1'
+            continue
+    return "latin-1"
 
-    with open(input_csv, 'r', encoding=encoding, errors='replace') as f:
-        reader = csv.reader(f)
-        next(reader)  # Skip header
 
-        for row in reader:
-            try:
-                # 数据清洗
-                req_header = row[0].strip().replace('""', '"')
-                req_body = row[1].strip()
-                resp_header = row[2].strip().replace('""', '"')
-                resp_body = row[3].strip()
+def _records(path: str | Path, encoding: str | None) -> Iterator[tuple[int, list[str]]]:
+    with open(path, "r", encoding=encoding or detect_encoding(path), newline="") as handle:
+        reader = csv.reader(handle, strict=True)
+        next(reader, None)
+        yield from enumerate(reader, start=2)
 
-                # 生成数据包
-                packets = generate_tcp_stream(req_header, req_body, resp_header, resp_body)
-                all_packets.extend(packets)
 
-            except Exception as e:
-                print(f"Error processing row: {str(e)}")
-                continue
+def _write_verified(staged: Path, packets: list) -> None:
+    write_pcap(staged, packets)
+    report = validate_pcap(staged)
+    if not report["passed"] or report["packet_count"] != len(packets):
+        error = next((c for c in report["checks"] if c["status"] == "failed"), {})
+        raise ValueError(
+            f"PCAP validation failed: packet {error.get('packet', '-')}, "
+            f"{error.get('field', 'count')} {error.get('message', '')}"
+        )
 
-    # 按时间排序并保存
-    all_packets.sort(key=lambda x: x.time)
-    wrpcap(output_pcap, all_packets)
+
+def csv_to_pcap(
+    input_csv: str | Path, output_pcap: str | Path, *,
+    config: NetworkConfig | None = None, seed: int | None = None,
+    start_time: float | None = None, encoding: str | None = None,
+    skip_errors: bool = False,
+) -> int:
+    """Convert the original four columns in order and return the number of sessions."""
+    config = config or NetworkConfig()
+    config.validate()
+    if Path(input_csv).resolve() == Path(output_pcap).resolve():
+        raise ValueError("Input and output must be different files")
+    rng = random.Random(seed)
+    base_time = time.time() if start_time is None else start_time
+    if not math.isfinite(base_time) or not 0 <= base_time < 2**32:
+        raise ValueError("start_time must be in the PCAP timestamp range")
+    packets = []
+    row_count = 0
+    for line_number, row in _records(input_csv, encoding):
+        try:
+            if len(row) < 4:
+                raise ValueError(f"expected at least 4 columns, got {len(row)}")
+            stream = generate_tcp_stream(
+                *row[:4], config=config, rng=rng, timestamp=base_time + len(packets) * config.interval,
+            )
+            # With --skip-errors a wire error must reject only its own session.
+            if skip_errors:
+                with tempfile.TemporaryDirectory() as work:
+                    _write_verified(Path(work) / "row.pcap", stream)
+        except ValueError as exc:
+            message = f"CSV line {line_number}: {exc}"
+            if not skip_errors:
+                raise ValueError(message) from exc
+            print(f"warning: {message}", file=sys.stderr)
+            continue
+        if len(packets) + len(stream) > MAX_PACKETS:
+            raise ValueError(f"PCAP exceeds {MAX_PACKETS} packets. Split the CSV or use Studio batch mode")
+        packets.extend(stream)
+        row_count += 1
+    if not row_count:
+        raise ValueError("CSV contains no valid HTTP sessions")
+    output = Path(output_pcap)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".txt2pcap-") as work:
+        staged = Path(work) / "output.pcap"
+        _write_verified(staged, packets)
+        staged.replace(output)
+    return row_count
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Convert HTTP CSV records to a verified synthetic TCP PCAP")
+    parser.add_argument("input_csv", type=Path)
+    parser.add_argument("output_pcap", type=Path)
+    parser.add_argument("--seed", type=int, help="reproducible ports and sequence numbers")
+    parser.add_argument("--start-time", type=float, help="Unix timestamp for the first packet")
+    parser.add_argument("--interval", type=float, default=0.1, help="seconds between consecutive packets")
+    parser.add_argument("--client-ip", default=DEFAULT_CLIENT_IP)
+    parser.add_argument("--server-ip", help="override the destination IP without rewriting Host or querying DNS")
+    parser.add_argument("--client-mac", default=DEFAULT_CLIENT_MAC)
+    parser.add_argument("--server-mac", default=DEFAULT_SERVER_MAC)
+    parser.add_argument("--default-port", type=int, default=80)
+    parser.add_argument("--ttl", type=int, default=64)
+    parser.add_argument("--encoding", help="CSV encoding (auto-detected by default)")
+    parser.add_argument("--skip-errors", action="store_true", help="warn and skip invalid CSV records")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = NetworkConfig(
+        client_ip=args.client_ip, client_mac=args.client_mac, server_mac=args.server_mac,
+        ttl=args.ttl, default_port=args.default_port, interval=args.interval, server_ip=args.server_ip,
+    )
+    try:
+        count = csv_to_pcap(
+            args.input_csv, args.output_pcap, config=config, seed=args.seed,
+            start_time=args.start_time, encoding=args.encoding, skip_errors=args.skip_errors,
+        )
+    except (OSError, ValueError, LookupError, csv.Error) as exc:
+        parser.error(str(exc))
+    print(f"converted {count} row(s) to {args.output_pcap} (PCAP verified)")
+    return 0
 
 
 if __name__ == "__main__":
-    csv_to_pcap("input.csv", "output.pcap")
+    raise SystemExit(main())

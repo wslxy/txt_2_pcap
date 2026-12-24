@@ -1,0 +1,3 @@
+template_id,client_ip,server_ip,server_port,method,url,response_status,response_body,seed
+http-get,192.0.2.10,203.0.113.10,80,GET,/index.html,200,hello,12
+http-404,192.0.2.11,203.0.113.10,8080,GET,/missing,404,未找到页面,13

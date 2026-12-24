@@ -1,0 +1,69 @@
+# Txt2Pcap Studio 1.0 本地验收记录
+
+2026-12-23 至 2026-12-24，在 Windows x64 本机完成。Git 基线为 57e4803，验收对象包含工作区中的 CLI 改造、服务端、前端与测试。临时服务使用独立 SQLite 目录和回环端口。日常运行入口使用 127.0.0.1 的 8000 端口。
+
+## 环境与复验命令
+
+Python 3.13.17、Scapy 2.8.0、Pydantic 2.14.4、FastAPI 0.168.4、Uvicorn 0.58.0、Starlette 1.11.2、pytest 9.2.0、httpx2 2.18.1、Node.js 24.22.3、npm 11.19.1、Vite 8.4.5、TShark 4.6.10。前端依赖从 package-lock.json 安装。程序使用标准库 SQLite 和进程内线程池，浏览器使用 React、TypeScript、React Router 和 TanStack Query。
+
+~~~powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m pytest -q --tb=short
+.\.venv\Scripts\python.exe -m compileall -q backend/app backend/batches.py packet_engine.py pcap_validation.py txt_2_pcap.py
+npm --prefix frontend ci
+npm --prefix frontend run typecheck
+npm --prefix frontend run build
+.\.venv\Scripts\python.exe txt_2_pcap.py examples/http.csv output.pcap --start-time 1700000000 --seed 42
+git diff --check
+~~~
+
+## 自动化回归
+
+全新虚拟环境中共通过 82 项，失败、错误、跳过均为 0，用时 32.58 秒。用例中包含对可选 TShark 的实机调用，缺少工具时仅该实机用例会跳过。依赖检查、Python 编译、TypeScript 类型检查、Vite 生产构建和 Git 空白检查通过。Windows Git 提示检出时会转换 LF 和 CRLF。
+
+| 测试文件 | 通过数 | 核验重点 |
+|---|---:|---|
+| [test_txt_2_pcap.py](../test_txt_2_pcap.py) | 9 | 公开调用、Host、正文空白、错误跳过、GB18030、空文件、覆盖保护 |
+| [test_packet_engine.py](../test_packet_engine.py) | 39 | 真实帧、TCP 回绕和握手关闭、窗口、分段重组、乱序重传、HTTP、IPv6、VLAN、DNS、UDP、ICMP、ARP、MQTT、Modbus、截断、校验和、TShark |
+| [test_store.py](../backend/tests/test_store.py) | 8 | 并发重名、受限路径、活动任务、重启恢复 |
+| [test_studio.py](../backend/tests/test_studio.py) | 10 | API 成功与错误、全部预设、单次下载、再上传、模板版本竞争、ZIP 恢复及回滚、写报告失败、重做批量任务 |
+| [test_batches.py](../backend/tests/test_batches.py) | 16 | 三种输入、四列兼容、矩阵、行号、失败策略、队列暂停和取消、重试、逐行下载、路径和数量限制 |
+
+早期 7 项原有测试通过。共享引擎和后端首轮合并回归通过 56 项。前端接入时为 63 项，批量和协议补充后为 82 项。初次合并测试的 Windows 临时目录创建失败已修复，默认 pytest 每次分配独立临时目录。开发依赖改用当前 Starlette 支持的 httpx2。初期前端尚在建立，首轮完整类型检查与构建在界面接入时执行，后续两轮均重新构建并重测 CLI。
+
+## 真实报文核验
+
+1. CLI 示例输出 1577 字节、两条会话、18 帧，时间从 1700000000.000000 到 1700000001.700000。Scapy 检查 8080 和 80 端口、两组目标 IP 与中文正文。校验器通过 494 次，警告和失败均为 0，CLI 默认未启用外部工具，记 1 项未检查。另用 TShark 命令读取，识别到 GET、200、POST、201。重复运行的 PCAP SHA-256 为 6C5E2ABBC206804BC13E854C4BDD113585B11326ADD94AFD5AF182C6B984FDAA。
+2. 16 个模板逐一通过真实 HTTP 接口生成。分别使用 IPv4 与 IPv6，ARP 只用 IPv4，均带 VLAN 73、优先级 3、种子 616 和起始时间 1700000000。31 组均从下载链接取回，Scapy 检查 208 帧的链路类型、IP 版本、VLAN、帧数。生成报告累计通过 8833 次，警告、失败、未检查均为 0。每组 TShark 退出码均为 0，读包数与配置和回读结果一致。协议列包括 HTTP、HTTP/JSON、TCP、UDP、DNS、ICMP、ICMPv6、ARP、MQTT、Modbus/TCP。
+3. 浏览器从 GET 模板开始，客户端 192.0.2.38 端口 50275，服务端 203.0.113.77 端口 8080，路径 /notes，Host 为 example.test:8080。响应正文含前导空格、中文和末尾换行，共 29 字节。种子 2026，起始时间 1700000000，间隔 0.1 秒。启用增强校验后生成 778 字节、9 帧，通过 355 次。上传同一文件通过 251 次。两份报告均为零警告、零失败、零未检查。上传验证没有原始场景约束，因此检查次数较少。两次解析的包数组完全一致。
+4. 从相同配置直接再次生成、刷新历史任务后重新载入并生成、重启服务后再次下载，均与首个文件逐字节一致。SHA-256 为 11F701C90152F61D84E334FBFA657926BE23BDE2B08141DEEA8C0D6739FABA15。额外用 TShark 开启 IP 和 TCP 校验和检查，9 帧两列状态均为 1，表示正确。
+
+以下命令可复查下载的 IPv4 HTTP 样本。请使用实际 TShark 安装位置和下载文件名。
+
+~~~powershell
+tshark -n -r enhanced.pcap -o tcp.check_checksum:TRUE -o ip.check_checksum:TRUE -T fields -e frame.number -e ip.checksum.status -e tcp.checksum.status -e http.request.method -e http.response.code -e http.content_length
+~~~
+
+## 浏览器验收
+
+独立开发服务通过 npm run dev 在本机 18173 临时端口启动，首页及 /api/health 代理均返回 200。生产构建由 FastAPI 同源托管。8000 端口的工作台和 /docs 返回 200，/openapi.json 列出 23 个 API 路径。测试服务已关闭。
+
+会话缺少 Browser 插件，使用 Playwright Chromium 访问实际 Uvicorn 服务。以 1536×1024 和 390×844 为主要视口，补查 320、375、440、620、768、820、930、980、1080、1280、1440 像素宽度。八个顶级页面均可访问，页面标题和路由匹配，页面有内容，无框架错误遮罩、页面级横向溢出或相关控制台错误。宽表可在内部滚动。首次进入日常服务检查为 1 个项目、16 个模板、0 个任务。手动构造页增强预览通过 355 次且未新增历史任务。
+
+| 操作路径 | 实测结果 |
+|---|---|
+| 项目管理、模板中心 | 项目新建、编辑、复制、删除、ZIP 导入导出和切换正常。模板新增、复制、编辑、导入导出和删除正常。导入项目后可查看历史与模板 |
+| 手动构造、包时间线 | 自动预览、完整字段、逐层展开、HEX / ASCII、专家模式第 4 包 TTL 改为 48、生成、下载配置与两种报告、重新上传均通过 |
+| 批量制作 | 浏览器导入 CSV 生成 2 份共 18 帧，JSONL 生成 3 份共 13 帧，矩阵生成 8 份共 72 帧。矩阵重试的 8 份 PCAP 逐字节相同，单行直接下载与 ZIP 内对应文件相同 |
+| 批量异常 | 一条有效 DNS、一个畸形 JSON、一个越界端口，结果为 1 成功、2 失败。100 条任务暂停、继续并取消，最后一轮实测完成 8 条，其余标为跳过。完成数随取消时间变化 |
+| 验证中心 | 上传截断 DNS 文件，定位到 record.available_bytes。手动改坏 ACK、正文长度错误、校验和错误都能触发失败。失败生成任务的 PCAP 下载返回 404 |
+| 任务中心 | 重新加载页面和重启服务后仍可查询报告、读取配置和下载报文。项目删除后恢复副本的下载继续有效 |
+| 网络知识库 | 握手分步、HTTP 播放、Seq 回绕、/31 子网、中文十六进制往返、错误长度、Flags 切换、IPv6 过滤器生成和 DNS 示例跳转均完成 |
+
+对照工作台和构造器设计图复核了首屏导航顺序、页名与主操作、统计栏、快捷入口、表格列、双栏编辑和包高亮。已调整桌面字号、手机任务布局、时间线表头和截断帧定位。首屏导航与操作名称符合设计，批量入口文案明确列出了三种格式，数据和包长使用实测值，增加了 IP 版本快捷填写及载荷摘要。
+
+## 范围
+
+本次覆盖本机单进程和 Chromium，移动尺寸通过浏览器视口模拟。PCAP 为经典 Ethernet 格式，HTTP 按每个 TCP 连接一次请求响应处理。超出支持范围的分片、扩展头和复杂长连接需要结合完整抓包复核。其他浏览器、操作系统、真实移动设备及长期高负载运行仍待专项验证。

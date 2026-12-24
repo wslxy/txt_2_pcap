@@ -1,0 +1,206 @@
+import { useEffect, useRef, type ReactNode } from 'react'
+import {
+  AlertCircle,
+  ArrowUpFromLine,
+  CircleCheck,
+  CircleDashed,
+  CircleX,
+  Download,
+  LoaderCircle,
+  RotateCw,
+  TriangleAlert,
+  X,
+} from 'lucide-react'
+import { ApiError, apiUrl, useHealth } from './api'
+import { statusNames, valueText, type Task } from './model'
+
+export function Status({ value }: { value: keyof typeof statusNames }) {
+  const Icon =
+    value === 'success' || value === 'passed'
+      ? CircleCheck
+      : value === 'failed'
+        ? CircleX
+        : value === 'warning' || value === 'partial'
+          ? TriangleAlert
+          : CircleDashed
+  return (
+    <span className={'status ' + value}>
+      <Icon size={16} />
+      {statusNames[value] || value}
+    </span>
+  )
+}
+
+export function Loading({ children = '加载中…' }: { children?: ReactNode }) {
+  return (
+    <div className="empty" role="status">
+      <LoaderCircle className="spin" size={20} />
+      {children}
+    </div>
+  )
+}
+
+export function Failure({ error, retry }: { error: unknown; retry?: () => unknown }) {
+  if (!error) return null
+  const details = error instanceof ApiError ? error.details : null
+  return (
+    <div role="alert" className="error">
+      <AlertCircle size={18} />
+      <div>
+        {error instanceof Error ? error.message : String(error)}
+        {Array.isArray(details) &&
+          details.map((item, i) => (
+            <div key={i}>
+              {item.field || item.loc?.join('.')}: {item.message || item.msg || valueText(item)}
+            </div>
+          ))}
+      </div>
+      {retry && (
+        <button type="button" className="btn small" onClick={retry}>
+          <RotateCw />
+          重试
+        </button>
+      )}
+    </div>
+  )
+}
+
+export function Tabs<T extends string>({
+  items,
+  value,
+  change,
+}: {
+  items: readonly T[]
+  value: T
+  change: (value: T) => void
+}) {
+  return (
+    <div className="tabs">
+      {items.map((item) => (
+        <button
+          type="button"
+          key={item}
+          className={item === value ? 'active' : ''}
+          aria-pressed={item === value}
+          onClick={() => change(item)}
+        >
+          {item}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+export function Modal({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const dialog = ref.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
+  return (
+    <dialog
+      ref={ref}
+      aria-label={title}
+      onCancel={(e) => {
+        e.preventDefault()
+        close()
+      }}
+    >
+      <header className="panel-header">
+        <h2>{title}</h2>
+        <button type="button" aria-label="关闭" className="icon-btn" onClick={close}>
+          <X />
+        </button>
+      </header>
+      <div className="panel-body">{children}</div>
+    </dialog>
+  )
+}
+
+export function ImportFile({
+  accept,
+  children,
+  onSelect,
+  disabled = false,
+}: {
+  accept: string
+  children: ReactNode
+  onSelect: (file: File) => void
+  disabled?: boolean
+}) {
+  const input = useRef<HTMLInputElement>(null)
+  return (
+    <>
+      <button type="button" className="btn" disabled={disabled} onClick={() => input.current?.click()}>
+        <ArrowUpFromLine />
+        {children}
+      </button>
+      <input
+        type="file"
+        hidden
+        ref={input}
+        accept={accept}
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0]
+          if (file) onSelect(file)
+          event.currentTarget.value = ''
+        }}
+      />
+    </>
+  )
+}
+
+const fileLabels: Record<string, string> = {
+  pcap: 'PCAP',
+  config: '配置 JSON',
+  report: '报告 JSON',
+  markdown: '报告 Markdown',
+  zip: '批量 ZIP',
+  manifest: '清单 JSON',
+}
+export function Downloads({ task }: { task: Task }) {
+  return (
+    <div className="row">
+      {Object.entries(fileLabels).map(
+        ([key, label]) =>
+          task.downloads[key] && (
+            <a
+              key={key}
+              className={'btn small ' + (key === 'pcap' || key === 'zip' ? 'primary' : '')}
+              href={apiUrl(task.downloads[key])}
+              download
+            >
+              <Download />
+              {label}
+            </a>
+          ),
+      )}
+    </div>
+  )
+}
+
+export function TsharkOption({ checked, change }: { checked: boolean; change: (value: boolean) => void }) {
+  const health = useHealth()
+  const tshark = health.data?.tshark
+  return (
+    <label className="check-row">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(event) => change(event.target.checked)}
+        disabled={!tshark?.available && !checked}
+      />
+      tshark 增强验证
+      <span className="muted">
+        {health.isPending
+          ? '检测中'
+          : health.isError
+            ? '探测失败'
+            : tshark?.available
+              ? tshark.version
+              : String(tshark?.reason || '本机未检测到 tshark')}
+      </span>
+    </label>
+  )
+}

@@ -1,0 +1,240 @@
+export const protocols = ['http', 'tcp', 'udp', 'icmp', 'dns', 'arp', 'mqtt', 'modbus'] as const
+export type Protocol = (typeof protocols)[number]
+export const ports: Partial<Record<Protocol, number>> = {
+  http: 80,
+  tcp: 80,
+  udp: 9000,
+  dns: 53,
+  mqtt: 1883,
+  modbus: 502,
+}
+
+export interface PacketSpec {
+  index: number
+  time?: number
+  src?: string
+  dst?: string
+  src_mac?: string
+  dst_mac?: string
+  ttl?: number
+  sport?: number
+  dport?: number
+  flags?: string
+  seq?: number
+  ack?: number
+  window?: number
+  icmp_type?: number
+  icmp_code?: number
+  payload_hex?: string
+}
+
+export interface Scenario {
+  protocol: Protocol
+  client_ip: string
+  server_ip: string
+  client_mac: string
+  server_mac: string
+  client_port: number | null
+  server_port: number | null
+  ttl: number
+  vlan: number | null
+  vlan_priority: number
+  seed: number | null
+  start_time: number | null
+  interval: number
+  window: number
+  mss: number
+  tcp_timestamp: boolean
+  tcp_mode: 'full' | 'handshake' | 'rst'
+  client_isn: number | null
+  server_isn: number | null
+  method: string
+  url: string
+  host: string
+  request_headers: string
+  response_headers: string
+  request_body: string
+  response_body: string
+  response_status: number
+  auto_content_length: boolean
+  icmp_type: number | null
+  icmp_code: number
+  reply: boolean
+  dns_name: string
+  dns_answer: string
+  mqtt_client_id: string
+  modbus_unit: number
+  modbus_register: number
+  modbus_value: number
+  overrides: PacketSpec[]
+}
+
+export const defaults: Scenario = {
+  protocol: 'http',
+  client_ip: '192.168.1.100',
+  server_ip: '203.0.113.10',
+  client_mac: '00:0c:29:aa:bb:cc',
+  server_mac: '00:0c:29:dd:ee:ff',
+  client_port: null,
+  server_port: null,
+  ttl: 64,
+  vlan: null,
+  vlan_priority: 0,
+  seed: null,
+  start_time: null,
+  interval: 0.1,
+  window: 8192,
+  mss: 1460,
+  tcp_timestamp: false,
+  tcp_mode: 'full',
+  client_isn: null,
+  server_isn: null,
+  method: 'GET',
+  url: '/',
+  host: '',
+  request_headers: '',
+  response_headers: '',
+  request_body: '',
+  response_body: 'hello',
+  response_status: 200,
+  auto_content_length: true,
+  icmp_type: null,
+  icmp_code: 0,
+  reply: true,
+  dns_name: 'example.test',
+  dns_answer: '203.0.113.10',
+  mqtt_client_id: 'txt2pcap',
+  modbus_unit: 1,
+  modbus_register: 0,
+  modbus_value: 42,
+  overrides: [],
+}
+
+export interface Project {
+  id: string
+  name: string
+  description: string
+  tags: string[]
+  defaults: Partial<Scenario>
+  created_at: string
+  updated_at: string
+}
+
+export interface Template {
+  id: string
+  project_id: string | null
+  builtin: boolean
+  name: string
+  category: string
+  description: string
+  difficulty: string
+  version: string
+  parameters: string[]
+  rule: string
+  expected_packets: number
+  expected_protocol: string
+  expected_result: string
+  lesson: string
+  scenario: Scenario
+}
+
+export type CheckState = 'passed' | 'warning' | 'failed' | 'skipped'
+export interface Packet {
+  index: number
+  time: number
+  relative_time: number
+  src: string
+  dst: string
+  sport: number | null
+  dport: number | null
+  direction: 'c2s' | 's2c'
+  protocol: string
+  flags: string
+  seq: number | null
+  ack: number | null
+  length: number
+  payload_length: number
+  hex: string
+  ascii: string
+  layers: Record<string, Record<string, unknown>>
+  status: CheckState
+}
+
+export interface Check {
+  status: CheckState
+  packet: number | null
+  field: string
+  expected: unknown
+  actual: unknown
+  message: string
+  suggestion: string
+}
+export interface Tshark {
+  available: boolean
+  version?: string | null
+  [key: string]: unknown
+}
+export interface Report {
+  status: CheckState
+  passed: boolean
+  counts: Record<CheckState, number>
+  packet_count: number
+  checks: Check[]
+  tshark: Tshark
+}
+export interface Preview {
+  scenario: Scenario
+  packets: Packet[]
+  packet_count: number
+  report: Report
+}
+export const statusNames = {
+  queued: '等待中',
+  running: '运行中',
+  paused: '已暂停',
+  cancelling: '取消中',
+  cancelled: '已取消',
+  success: '已完成',
+  partial: '部分完成',
+  failed: '失败',
+  warning: '警告',
+  passed: '通过',
+  skipped: '未检查',
+}
+export const kindNames = { generate: '生成', validate: '验证', batch: '批量' }
+export interface Task {
+  id: string
+  project_id: string
+  template_id: string | null
+  kind: keyof typeof kindNames
+  status: 'queued' | 'running' | 'paused' | 'cancelling' | 'cancelled' | 'success' | 'partial' | 'failed'
+  validation_status?: CheckState
+  name: string
+  filename: string | null
+  protocol: string
+  started_at: string
+  finished_at: string | null
+  downloads: Record<string, string>
+  random_seed: number | null
+  error_code: string | null
+  error_message: string | null
+  packet_count: number
+  engine_version: string
+  scapy_version: string
+}
+export interface TaskDetail extends Task {
+  input_snapshot: Partial<Scenario>
+  logs: { time: string; message: string }[]
+  report: Report | null
+  packets: Packet[]
+}
+
+export function valueText(value: unknown): string {
+  if (value == null || value === '') return '—'
+  return typeof value === 'object' ? JSON.stringify(value) : String(value)
+}
+
+export function dateTime(value?: string | null) {
+  if (!value) return '—'
+  return new Date(value).toLocaleString('sv-SE', { hour12: false })
+}

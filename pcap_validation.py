@@ -1,0 +1,828 @@
+"""Read classic PCAP records and independently verify their serialized bytes."""
+from __future__ import annotations
+
+import hashlib
+import html
+import os
+import re
+import shutil
+import struct
+import subprocess
+import time
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Iterable, Literal, TypedDict
+
+from scapy.error import Scapy_Exception
+from scapy.layers.dns import DNS
+from scapy.layers.inet import IP, TCP, UDP
+from scapy.layers.inet6 import IPv6
+from scapy.layers.l2 import ARP, Dot1Q, Ether
+from scapy.packet import Packet
+from scapy.utils import checksum
+
+from packet_engine import MASK32, MAX_PACKETS, SessionSpec, build_packets, parse_host
+
+_MAGIC = {
+    b"\xd4\xc3\xb2\xa1": ("<", 1_000_000), b"\xa1\xb2\xc3\xd4": (">", 1_000_000),
+    b"\x4d\x3c\xb2\xa1": ("<", 1_000_000_000), b"\xa1\xb2\x3c\x4d": (">", 1_000_000_000),
+}
+MAX_CAPTURE_SIZE = 16 * 1024 * 1024
+
+
+class ValidationReport(TypedDict):
+    status: Literal["passed", "failed", "warning"]
+    passed: bool
+    counts: dict[str, int]
+    packet_count: int
+    packets: list[dict]
+    checks: list[dict]
+    tshark: dict
+
+
+class _Checks:
+    """Keep successes per rule and failures per packet to bound large reports."""
+
+    def __init__(self) -> None:
+        self.rows = []
+        self.success = set()
+        self.statuses = {}
+        self.counts = dict.fromkeys(("passed", "warning", "failed", "skipped"), 0)
+
+    def add(self, status, packet, field, expected, actual, message, suggestion=""):
+        self.counts[status] += 1
+        if status == "passed":
+            if field in self.success:
+                return
+            self.success.add(field)
+        if packet and status in ("failed", "warning") and self.statuses.get(packet) != "failed":
+            self.statuses[packet] = status
+        if len(self.rows) < 2000 or (status == "failed" and self.counts[status] == 1):
+            self.rows.append({
+                "status": status, "packet": packet, "field": field,
+                "expected": expected, "actual": actual, "message": message,
+                "suggestion": suggestion,
+            })
+
+    def check(self, packet, field, expected, actual, suggestion, *, valid=None, level="failed"):
+        ok = actual == expected if valid is None else valid
+        if ok:
+            self.add("passed", packet, field, expected, actual, f"{field} 校验通过")
+        else:
+            self.add(level, packet, field, expected, actual, f"{field} 与预期不符", suggestion)
+        return ok
+
+
+def _records(path: Path, checks: _Checks):
+    size = path.stat().st_size
+    if not checks.check(None, "pcap.size", f"24..{MAX_CAPTURE_SIZE}", size,
+                        "选择完整的 PCAP 文件或分割大型文件", valid=24 <= size <= MAX_CAPTURE_SIZE):
+        return
+    with path.open("rb") as source:
+        header = source.read(24)
+        magic = header[:4]
+        if not checks.check(None, "pcap.magic", "classic PCAP", magic.hex(),
+                            "请将抓包另存为经典 PCAP 格式", valid=magic in _MAGIC and len(header) == 24):
+            return
+        endian, scale = _MAGIC[magic]
+        major, minor, _, _, snaplen, linktype = struct.unpack(endian + "HHIIII", header[4:])
+        checks.check(None, "pcap.version", "2.4", f"{major}.{minor}", "检查 PCAP 全局头")
+        if not checks.check(None, "pcap.linktype", 1, linktype, "请选择 Ethernet 链路类型的抓包"):
+            return
+        checks.check(None, "pcap.snaplen", "14..16777216", snaplen,
+                     "检查抓包长度限制", valid=14 <= snaplen <= MAX_CAPTURE_SIZE)
+        previous = -1
+        seen = {}
+        for number in range(1, MAX_PACKETS + 2):
+            record = source.read(16)
+            if not record:
+                break
+            if number > MAX_PACKETS:
+                checks.check(None, "pcap.packet_limit", MAX_PACKETS, number, "请分割后再验证")
+                break
+            if not checks.check(number, "record.header_length", 16, len(record), "记录头被截断，请重新导出"):
+                break
+            seconds, fraction, length, wirelen = struct.unpack(endian + "IIII", record)
+            stamp = seconds * scale + fraction
+            checks.check(number, "record.timestamp_fraction", f"< {scale}", fraction,
+                         "校正时间戳小数部分", valid=fraction < scale)
+            checks.check(number, "record.timestamp_order", f">= {previous / scale}", stamp / scale,
+                         "校正包时间顺序", valid=stamp >= previous)
+            previous = stamp
+            if not checks.check(number, "record.captured_length", f"14..{min(snaplen, 65535)}", length,
+                                "检查记录长度与 SnapLen", valid=14 <= length <= min(snaplen, 65535)):
+                break
+            checks.check(number, "record.wire_length", wirelen, length, "请以完整包长重新抓取")
+            frame = source.read(length)
+            if not checks.check(number, "record.available_bytes", length, len(frame), "数据包被截断，请重新导出"):
+                break
+            digest = hashlib.sha256(frame).digest()
+            if digest in seen:
+                checks.add("warning", number, "record.duplicate", "唯一帧", seen[digest],
+                           "与较早的帧字节完全相同", "确认是否属于合法重传")
+            else:
+                seen[digest] = number
+            yield number, stamp / scale, frame
+
+
+def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet) -> dict:
+    layers = {"Ethernet": {"src": frame.src, "dst": frame.dst, "type": f"0x{frame.type:04x}"}}
+    if Dot1Q in frame:
+        tag = frame[Dot1Q]
+        layers["VLAN"] = {"id": tag.vlan, "priority": tag.prio, "type": f"0x{tag.type:04x}"}
+    row = {
+        "index": index, "time": stamp, "relative_time": round(stamp - initial, 9),
+        "src": frame.src, "dst": frame.dst, "sport": None, "dport": None, "direction": "c2s",
+        "protocol": "Ethernet", "flags": "", "seq": None, "ack": None,
+        "length": len(raw), "payload_length": 0, "hex": raw.hex(" "),
+        "ascii": "".join(chr(b) if 32 <= b <= 126 else "." for b in raw),
+        "layers": layers, "status": "passed",
+    }
+    outer = frame.payload
+    if isinstance(outer, Dot1Q):
+        outer = outer.payload
+    if isinstance(outer, ARP):
+        # Unrecognised ARP address sizes are returned as bytes by Scapy.
+        arp = {key: str(getattr(outer, key)) for key in ("psrc", "pdst", "hwsrc", "hwdst")}
+        row.update(src=arp["psrc"], dst=arp["pdst"], protocol="ARP")
+        layers["ARP"] = {"op": outer.op, **arp}
+        return row
+    if not isinstance(outer, (IP, IPv6)):
+        return row
+    row.update(src=outer.src, dst=outer.dst, protocol="IPv4" if isinstance(outer, IP) else "IPv6")
+    if isinstance(outer, IP):
+        layers["IPv4"] = {
+            "src": outer.src, "dst": outer.dst, "ttl": outer.ttl, "protocol": outer.proto,
+            "header_length": outer.ihl * 4, "total_length": outer.len, "checksum": outer.chksum,
+        }
+    else:
+        layers["IPv6"] = {
+            "src": outer.src, "dst": outer.dst, "hop_limit": outer.hlim, "next_header": outer.nh,
+            "header_length": 40, "payload_length": outer.plen,
+        }
+    transport = outer.payload
+    if isinstance(transport, (TCP, UDP)):
+        row.update(sport=transport.sport, dport=transport.dport)
+        if isinstance(transport, TCP):
+            row.update(protocol="TCP", flags=str(transport.flags), seq=transport.seq, ack=transport.ack)
+            layers["TCP"] = {
+                "sport": transport.sport, "dport": transport.dport, "flags": str(transport.flags),
+                "seq": transport.seq, "ack": transport.ack, "window": transport.window,
+                "header_length": transport.dataofs * 4, "checksum": transport.chksum,
+                "options": ", ".join(f"{name}={value}" for name, value in transport.options),
+            }
+        else:
+            row.update(protocol="UDP")
+            layers["UDP"] = {
+                "sport": transport.sport, "dport": transport.dport,
+                "length": transport.len, "checksum": transport.chksum,
+            }
+        data = bytes(transport.payload)
+        row["payload_length"] = len(data)
+        if DNS in transport:
+            dns = transport[DNS]
+            layers["DNS"] = {"id": dns.id, "qr": dns.qr, "questions": dns.qdcount, "answers": dns.ancount}
+            row["protocol"] = "DNS"
+        elif data and re.match(rb"(?:HTTP/1\.[01] |\S+ \S+ HTTP/1\.[01])", data):
+            row["protocol"] = "HTTP"
+            layers["HTTP"] = {"start_line": data[:256].split(b"\r\n", 1)[0].decode("utf-8", "replace")}
+    elif getattr(outer, "proto" if isinstance(outer, IP) else "nh") in (1, 58) and hasattr(transport, "code"):
+        row.update(protocol="ICMP", payload_length=max(0, len(bytes(transport)) - 8))
+        layers["ICMP"] = {"type": transport.type, "code": transport.code,
+                          "checksum": getattr(transport, "cksum" if isinstance(outer, IPv6) else "chksum", None)}
+        if transport.type in ((128, 129) if isinstance(outer, IPv6) else (0, 8)):
+            layers["ICMP"].update(id=transport.id, seq=transport.seq)
+    return row
+
+
+def _flow_key(row: dict) -> tuple:
+    src = (row["src"], row["sport"])
+    dst = (row["dst"], row["dport"])
+    transport = next((name for name in ("TCP", "UDP") if name in row["layers"]), row["protocol"])
+    return transport, row["layers"].get("VLAN", {}).get("id"), tuple(sorted((src, dst)))
+
+
+def summarize_packets(packets: Iterable[Packet]) -> list[dict]:
+    rows = []
+    origins = {}
+    for number, packet in enumerate(packets, 1):
+        raw = bytes(packet)
+        stamp = float(packet.time)
+        row = _summary(number, stamp, rows[0]["time"] if rows else stamp, raw, Ether(raw))
+        endpoint = row["src"], row["sport"]
+        if origins.setdefault(_flow_key(row), endpoint) != endpoint:
+            row["direction"] = "s2c"
+        rows.append(row)
+    return rows
+
+
+def _u16(data: bytes, offset: int) -> int:
+    return struct.unpack_from("!H", data, offset)[0]
+
+
+def _verify_frame(raw: bytes, row: dict, checks: _Checks) -> bytes | None:
+    """Use the raw record, independent of inferred Scapy fields and protocol labels."""
+    i = row["index"]
+    layers = row["layers"]
+    offset = 14
+    kind = _u16(raw, 12)
+    checks.check(i, "ether.src", "单播 MAC", layers["Ethernet"]["src"], "检查源 MAC 地址",
+                 valid=raw[6:12] != bytes(6) and not raw[6] & 1)
+    checks.check(i, "ether.dst", "非零 MAC", layers["Ethernet"]["dst"], "检查目标 MAC 地址",
+                 valid=raw[:6] != bytes(6))
+    if kind == 0x8100:
+        if not checks.check(i, "vlan.header", 4, len(raw) - 14, "检查 VLAN 首部", valid=len(raw) >= 18):
+            return None
+        tag, kind = struct.unpack_from("!HH", raw, 14)
+        checks.check(i, "vlan.id", "0..4094", tag & 4095, "VLAN ID 4095 为保留值", valid=(tag & 4095) != 4095)
+        checks.check(i, "vlan.priority", "0..7", tag >> 13, "检查 VLAN 优先级", valid=(tag >> 13) <= 7)
+        offset = 18
+    if not checks.check(i, "ether.type", "IPv4 / IPv6 / ARP", hex(kind), "请使用受支持的链路层协议",
+                        valid=kind in (0x800, 0x86DD, 0x806)):
+        return None
+    ip = raw[offset:]
+    if kind == 0x806:
+        if not checks.check(i, "arp.header", "Ethernet / IPv4", ip[:6].hex(), "检查 ARP 地址类型及长度",
+                            valid=len(ip) >= 28 and ip[:6] == b"\x00\x01\x08\x00\x06\x04"):
+            return None
+        checks.check(i, "arp.op", "1 / 2", _u16(ip, 6), "检查 ARP 操作码", valid=_u16(ip, 6) in (1, 2))
+        checks.check(i, "arp.sender", raw[6:12].hex(), ip[8:14].hex(), "核对 ARP 与 Ethernet 源 MAC")
+        if _u16(ip, 6) == 2 and raw[:6] != b"\xff" * 6:
+            checks.check(i, "arp.target", raw[:6].hex(), ip[18:24].hex(), "核对 ARP 与 Ethernet 目标 MAC")
+        return b""
+
+    ipv6 = kind == 0x86DD
+    minimum = 40 if ipv6 else 20
+    if not checks.check(i, "ip.available", f">= {minimum}", len(ip), "IP 首部被截断", valid=len(ip) >= minimum):
+        return None
+    checks.check(i, "ip.version", 6 if ipv6 else 4, ip[0] >> 4, "核对 EtherType 与 IP 版本")
+    size = 40 if ipv6 else (ip[0] & 15) * 4
+    total = 40 + _u16(ip, 4) if ipv6 else _u16(ip, 2)
+    if not checks.check(i, "ip.header_length", f"{minimum}..{len(ip)}", size,
+                        "核对 IP 首部长度", valid=minimum <= size <= len(ip)):
+        return None
+    # Ethernet may pad small packets to 60 bytes (or 64 with an FCS).
+    valid_length = size <= total <= len(ip) and (total == len(ip) or len(raw) in (60, 64))
+    if not checks.check(i, "ip.total_length", len(ip), total,
+                        "核对 IP 长度与帧长度", valid=valid_length):
+        return None
+    ttl = ip[7 if ipv6 else 8]
+    checks.check(i, "ip.hop_limit" if ipv6 else "ip.ttl", "1..255", ttl,
+                 "检查 TTL 或 Hop Limit", valid=ttl > 0)
+    if not ipv6:
+        checks.check(i, "ip.checksum", 0, checksum(ip[:size]), "重新计算 IPv4 首部校验和")
+        if _u16(ip, 6) & 0x3FFF:
+            checks.add("skipped", i, "ip.fragment", "完整数据报", "IPv4 分片", "仅校验 IPv4 首部", "请先重组分片")
+            return None
+    protocol = ip[6 if ipv6 else 9]
+    if protocol not in (6, 17, 58 if ipv6 else 1):
+        checks.add("skipped", i, "ip.protocol", "TCP / UDP / ICMP", protocol,
+                   "该上层协议或扩展首部未检查", "可在 Wireshark 中复核")
+        return None
+    checks.add("passed", i, "ip.protocol", "TCP / UDP / ICMP", protocol, "上层协议与首部匹配")
+    segment = ip[size:total]
+    pseudo = (ip[8:40] + struct.pack("!I3xB", len(segment), protocol) if ipv6
+              else ip[12:20] + struct.pack("!BBH", 0, protocol, len(segment)))
+    if protocol in (1, 58):
+        checks.check(i, "icmp.checksum", 0, checksum((pseudo if ipv6 else b"") + segment), "重新计算 ICMP 校验和")
+        if not checks.check(i, "icmp.length", ">= 8", len(segment), "检查 ICMP 长度", valid=len(segment) >= 8):
+            return None
+        if segment[0] in ((128, 129) if ipv6 else (0, 8)):
+            checks.check(i, "icmp.echo.code", 0, segment[1], "回显请求和应答的 Code 应为 0")
+        return segment[8:]
+    name = "tcp" if protocol == 6 else "udp"
+    minimum = 20 if protocol == 6 else 8
+    if not checks.check(i, f"{name}.available", f">= {minimum}", len(segment),
+                        "传输层首部被截断", valid=len(segment) >= minimum):
+        return None
+    for field_name, position in (("sport", 0), ("dport", 2)):
+        port = _u16(segment, position)
+        checks.check(i, f"{name}.{field_name}", "1..65535", port, "检查端口值", valid=port > 0, level="warning")
+    if protocol == 17 and not ipv6 and _u16(segment, 6) == 0:
+        checks.add("skipped", i, "udp.checksum", "可选", 0, "IPv4 UDP 未启用校验和")
+    elif protocol == 17 and ipv6 and _u16(segment, 6) == 0:
+        checks.add("failed", i, "udp.checksum", "非零", 0, "IPv6 UDP 校验和为零", "重新计算 UDP 校验和")
+    else:
+        checks.check(i, f"{name}.checksum", 0, checksum(pseudo + segment),
+                     "核查伪首部及传输层校验和，主机本地抓包需留意校验和卸载")
+    if protocol == 17:
+        checks.check(i, "udp.length", len(segment), _u16(segment, 4), "检查 UDP 首部及载荷总长度")
+        size = 8
+        if "UDP" not in layers:
+            checks.add("failed", i, "udp.header", "UDP", row["protocol"], "UDP 首部无法解析", "检查 UDP 首部")
+            return None
+    else:
+        size = (segment[12] >> 4) * 4
+        if not checks.check(i, "tcp.header_length", f"20..{len(segment)}", size,
+                            "检查 TCP Data Offset", valid=20 <= size <= len(segment)):
+            return None
+        flags = segment[13]
+        checks.check(i, "tcp.flags", "SYN/FIN/RST 互斥", row["flags"], "检查 TCP 控制位组合",
+                     valid=(flags & 7) in (0, 1, 2, 4))
+        checks.check(i, "tcp.window", "> 0", _u16(segment, 14), "零窗口表示暂时无法接收数据",
+                     valid=_u16(segment, 14) > 0, level="warning")
+        if "TCP" not in layers:
+            checks.add("failed", i, "tcp.header", "TCP", row["protocol"], "TCP 首部无法解析", "检查 TCP 首部")
+            return None
+    payload = segment[size:]
+    row["payload_length"] = len(payload)
+    return payload
+
+
+def _sequence_delta(value: int, base: int) -> int:
+    """Signed distance within the TCP serial number half-space, including wrap."""
+    return ((value - base + 2**31) & MASK32) - 2**31
+
+
+def _reassemble(segments: list[tuple[dict, bytes]], start: int | None, checks: _Checks) -> bytes:
+    """Reorder the captured bytes without allocating memory for gaps in a stream."""
+    if not segments:
+        return b""
+    anchor = segments[0][0]["seq"]
+    ordered = sorted(segments, key=lambda item: _sequence_delta(item[0]["seq"], anchor))
+    first = ordered[0][0]["seq"] if start is None else start
+    data = bytearray()
+    for row, payload in ordered:
+        offset = _sequence_delta(row["seq"], first)
+        if not 0 <= offset <= len(data):
+            checks.add("failed", row["index"], "tcp.reassembly", (first + len(data)) & MASK32,
+                       row["seq"], "序列号存在缺口，无法完整重组", "检查丢失的数据段及抓包范围")
+            return b""
+        overlap = min(len(data) - offset, len(payload))
+        if overlap:
+            same = data[offset:offset + overlap] == payload[:overlap]
+            checks.add("warning" if same else "failed", row["index"], "tcp.retransmission",
+                       "重叠区字节相同", overlap, "检测到重传" if same else "重传数据与原数据不一致",
+                       "核对重传帧与原始段")
+        data.extend(payload[overlap:])
+    return bytes(data)
+
+
+@dataclass
+class _Connection:
+    rows: list[dict] = field(default_factory=list)
+    next_seq: list[int | None] = field(default_factory=lambda: [None, None])
+    first_seq: list[int | None] = field(default_factory=lambda: [None, None])
+    segments: list[list[tuple[dict, bytes]]] = field(default_factory=lambda: [[], []])
+    fin: list[bool] = field(default_factory=lambda: [False, False])
+    windows: list[int | None] = field(default_factory=lambda: [None, None])
+    in_flight: list[int] = field(default_factory=lambda: [0, 0])
+    last_ack: list[int | None] = field(default_factory=lambda: [None, None])
+    reset: bool = False
+
+    def consume(self, row: dict, payload: bytes, checks: _Checks, *, generated: bool) -> None:
+        self.rows.append(row)
+        reverse = row["direction"] == "s2c"
+        number, flags, seq = row["index"], row["flags"], row["seq"]
+        if self.reset or (self.fin[reverse] and payload):
+            checks.add("failed", number, "tcp.close", "无后续数据", flags,
+                       "关闭后仍有数据", "检查 FIN 与 RST 后的发送方向")
+        if len(self.rows) > 1 and "S" not in flags and "R" not in flags:
+            checks.check(number, "tcp.ack_flag", "ACK", flags, "已建立的连接需设置 ACK 标志", valid="A" in flags)
+        if self.rows[0]["flags"] == "S" and len(self.rows) <= 3:
+            expected = [("c2s", "S"), ("s2c", "SA"), ("c2s", "A")][len(self.rows) - 1]
+            if "R" not in flags:
+                checks.check(number, "tcp.handshake", " ".join(expected), row["direction"] + " " + flags,
+                             "核对 SYN、SYN-ACK、ACK 顺序与方向")
+        next_seq = self.next_seq[reverse]
+        if "S" in flags and not payload:
+            self.first_seq[reverse] = (seq + 1) & MASK32
+        if next_seq is not None:
+            checks.check(number, "tcp.seq", next_seq, seq,
+                         "序列号按载荷字节及 SYN、FIN 递增，留意丢包和重传",
+                         level="warning" if payload and not generated else "failed")
+        if "A" in flags and self.next_seq[not reverse] is not None:
+            ack, latest, previous = row["ack"], self.next_seq[not reverse], self.last_ack[reverse]
+            delayed = (not generated and previous is not None and _sequence_delta(ack, previous) >= 0
+                       and _sequence_delta(ack, latest) <= 0 and not self.fin[not reverse])
+            if checks.check(number, "tcp.ack", latest, ack, "检查对端下一序号，留意延迟确认和重传",
+                            valid=ack == latest or delayed):
+                self.in_flight[not reverse] = 0
+                self.last_ack[reverse] = ack
+        elif "A" not in flags:
+            checks.check(number, "tcp.ack_unused", 0, row["ack"], "未设置 ACK 标志时清零确认号")
+        self.windows[reverse] = row["layers"]["TCP"]["window"]
+        if payload:
+            self.in_flight[reverse] += len(payload)
+            limit = self.windows[not reverse]
+            # Imported captures may use TCP window scaling or omit negotiation.
+            if generated and limit is not None:
+                checks.check(number, "tcp.in_flight", f"<= {limit}", self.in_flight[reverse],
+                             "在接收窗口用尽前发送确认包", valid=self.in_flight[reverse] <= limit)
+            self.segments[reverse].append((row, payload))
+        end = (seq + len(payload) + int("S" in flags) + int("F" in flags)) & MASK32
+        if next_seq is None or _sequence_delta(end, next_seq) > 0:
+            self.next_seq[reverse] = end
+        if "F" in flags:
+            self.fin[reverse] = True
+        self.reset = "R" in flags
+
+    def finish(self, checks: _Checks, expected: SessionSpec | None) -> None:
+        first, last = self.rows[0], self.rows[-1]
+        if first["flags"] != "S" or (len(self.rows) < 3 and not self.reset):
+            checks.add("failed" if expected else "warning", first["index"], "tcp.handshake", "完整握手", "不完整",
+                       "未观察到完整握手", "确认抓包是否在会话中途开始")
+        if expected:
+            checks.check(last["index"], "tcp.reset_expected", expected.tcp_mode == "rst", self.reset,
+                         "请核对 TCP 模式与 RST 标志")
+            checks.check(last["index"], "tcp.close_expected", expected.tcp_mode == "full", all(self.fin),
+                         "请核对 TCP 模式与 FIN 标志")
+        if any(self.fin):
+            checks.check(last["index"], "tcp.fin", "双向 FIN 及最终 ACK", last["flags"],
+                         "检查连接关闭是否完整", valid=all(self.fin) and last["flags"] == "A",
+                         level="failed" if expected else "warning")
+        if self.reset:
+            checks.check(last["index"], "tcp.rst", "RST", last["flags"], "检查复位位置", valid="R" in last["flags"])
+        request, response = (_reassemble(segments, start, checks)
+                             for segments, start in zip(self.segments, self.first_seq))
+        application = expected.protocol if expected else None
+        if not application:
+            if b" HTTP/1." in request[:8192] or response.startswith(b"HTTP/1."):
+                application = "http"
+            elif request.startswith(b"\x10") and b"MQTT" in request[:12]:
+                application = "mqtt"
+            elif len(request) == 12 and request[2:6] == b"\x00\x00\x00\x06" and request[7] == 3:
+                application = "modbus"
+        if application not in {"http", "mqtt", "modbus"}:
+            return
+        for reverse, data in enumerate((request, response)):
+            group = self.segments[reverse]
+            if not group:
+                if expected:
+                    checks.add("failed", last["index"], f"{application}.payload", "双向载荷", "缺失",
+                               "消息缺失", "检查请求与响应是否完整")
+                continue
+            number = group[0][0]["index"]
+            if not data:
+                continue
+            if application == "http":
+                details = _http(checks, number, data, bool(reverse), request.startswith(b"HEAD "))
+            elif application == "mqtt":
+                kind = 0x20 if reverse else 0x10
+                valid = data == b"\x20\x02\x00\x00" if reverse else b"\x00\x04MQTT\x04" in data[:12]
+                checks.check(number, "mqtt.type", kind, data[0], "检查 MQTT CONNECT / CONNACK",
+                             valid=valid and data[0] == kind)
+                details = {"type": "CONNACK" if reverse else "CONNECT"}
+            else:
+                valid = (len(data) >= 8 and len(request) >= 8 and _u16(data, 0) == _u16(request, 0) and _u16(data, 2) == 0
+                         and _u16(data, 4) == len(data) - 6 and data[7] == 3)
+                checks.check(number, "modbus.mbap", "功能码 03、长度及事务匹配", len(data),
+                             "检查 MBAP 长度和事务编号", valid=valid)
+                details = {"function": 3, "transaction": _u16(data, 0)} if valid else {}
+            for row, _ in group:
+                row["protocol"] = application.upper()
+                row["layers"][application.upper()] = {**details, "reassembled_bytes": len(data)}
+
+
+def _chunk_length(body: bytes) -> int | None:
+    cursor, total = 0, 0
+    while cursor < len(body):
+        end = body.find(b"\r\n", cursor)
+        if end < 0:
+            break
+        size = body[cursor:end].partition(b";")[0]
+        if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size):
+            break
+        length = int(size, 16)
+        cursor = end + 2
+        if not length:
+            trailers = body[cursor:]
+            if trailers == b"\r\n" or (b":" in trailers and trailers.endswith(b"\r\n\r\n")):
+                return total
+            break
+        cursor += length
+        if body[cursor:cursor + 2] != b"\r\n":
+            break
+        total += length
+        cursor += 2
+    return None
+
+
+def _http(checks: _Checks, number: int, data: bytes, response: bool, head: bool) -> dict:
+    header, separator, body = data.partition(b"\r\n\r\n")
+    if not checks.check(number, "http.separator", "CRLF CRLF", "CRLF CRLF" if separator else "缺失",
+                        "用空行分隔首部和正文"):
+        return {}
+    if not checks.check(number, "http.header_bytes", "<= 65535", len(header),
+                        "检查 HTTP 首部长度限制", valid=len(header) <= 65535):
+        return {}
+    first, *fields = header.decode("utf-8", "replace").split("\r\n")
+    info = {"start_line": first[:256], "body_bytes": len(body)}
+    no_body = False
+    if response:
+        match = re.fullmatch(r"HTTP/1\.[01] ([1-5][0-9]{2})(?: [^\r\n]*)?", first)
+        checks.check(number, "http.status", "HTTP/1.x 100..599", first[:256],
+                     "核对响应方向及 HTTP 状态行", valid=bool(match))
+        if match:
+            status = int(match[1])
+            info["status_code"] = status
+            no_body = head or status < 200 or status in (204, 304)
+    else:
+        match = re.fullmatch(r"[!#$%&'*+.^_~|0-9A-Za-z-]+ [^\s\x00]+ HTTP/1\.[01]", first)
+        checks.check(number, "http.request", "METHOD path HTTP/1.x", first[:256],
+                     "检查请求方向及 HTTP 请求行", valid=bool(match))
+        if first.endswith("HTTP/1.1"):
+            try:
+                host, _ = parse_host("\r\n".join(fields))
+            except ValueError:
+                host = ""
+            checks.check(number, "http.host", "一个有效 Host", host, "检查 Host 与端口", valid=bool(host))
+            info["host"] = host
+    values: dict[str, list[str]] = {}
+    for line in fields:
+        key, colon, value = line.partition(":")
+        if not colon or not re.fullmatch(r"[!#$%&'*+.^_~|0-9A-Za-z-]+", key) or "\x00" in value:
+            checks.add("failed", number, "http.headers", "Header: value", "格式错误", "首部格式无效", "检查字段名称与换行符")
+            continue
+        values.setdefault(key.lower(), []).append(value.strip())
+    info["headers"] = ", ".join(values)[:256]
+    if "content-type" in values:
+        info["content_type"] = values["content-type"][0][:128]
+    lengths = values.get("content-length", [])
+    transfer = values.get("transfer-encoding", [])
+    if no_body:
+        checks.check(number, "http.body", 0, len(body), "HEAD 及无正文状态码必须使用空正文")
+    if transfer:
+        checks.check(number, "http.transfer_encoding", "仅 Transfer-Encoding", len(lengths),
+                     "移除与分块编码冲突的 Content-Length", valid=not lengths)
+        if transfer[-1].lower().endswith("chunked") and not no_body:
+            length = _chunk_length(body)
+            checks.check(number, "http.chunked", "完整分块数据", length,
+                         "检查每块十六进制长度与结束块", valid=length is not None)
+            info["body_bytes"] = length
+        elif not no_body:
+            checks.add("skipped", number, "http.transfer_encoding", "chunked", transfer[-1][:80], "未解析该传输编码")
+    if lengths:
+        valid = len(lengths) == 1 and bool(re.fullmatch(r"[0-9]{1,16}", lengths[0]))
+        if valid:
+            info["content_length"] = int(lengths[0])
+        if checks.check(number, "http.content_length_format", "单个非负整数", lengths[0][:20],
+                        "使用单个 Content-Length 字段", valid=valid) and not no_body:
+            checks.check(number, "http.content_length", int(lengths[0]), len(body),
+                         "依据完整重组后的实际字节数填写 Content-Length")
+    if not lengths and not transfer and body:
+        checks.add("skipped", number, "http.content_length", "可选", "缺失", "按会话载荷统计正文长度")
+    if any("utf-8" in value.lower() for value in values.get("content-type", [])) and not transfer:
+        try:
+            body.decode("utf-8")
+        except UnicodeDecodeError as error:
+            checks.add("failed", number, "http.utf8", "UTF-8", error.start,
+                       "正文与声明的 UTF-8 编码不符", "核对正文编码与 Content-Type 字符集")
+        else:
+            checks.add("passed", number, "http.utf8", "UTF-8", len(body), "正文符合 UTF-8 编码")
+    return info
+
+
+def _verify_udp(row: dict, payload: bytes, expected: SessionSpec | None, checks: _Checks, dns_ids: dict) -> None:
+    number = row["index"]
+    reverse = row["direction"] == "s2c"
+    if expected:
+        checks.check(number, "udp.direction", "c2s" if number == 1 else "s2c", row["direction"],
+                     "确认响应地址与端口和请求相反")
+    elif reverse:
+        checks.add("passed", number, "udp.direction", "反向四元组", "反向四元组", "已观察到反向数据报")
+    if expected and expected.protocol != "dns":
+        row["protocol"] = "UDP"
+        row["layers"].pop("DNS", None)
+        return
+    if not expected and row["protocol"] != "DNS":
+        return
+    if not checks.check(number, "dns.length", ">= 12", len(payload), "检查 DNS 首部长度", valid=len(payload) >= 12):
+        return
+    dns = DNS(payload)
+    key = (_flow_key(row), dns.id)
+    if expected:
+        checks.check(number, "dns.qr", int(number > 1), dns.qr, "检查 DNS 请求与响应标志")
+    if dns.qr:
+        checks.check(number, "dns.transaction_id", "匹配先前的请求", dns.id, "检查事务 ID、请求地址和端口",
+                     valid=key in dns_ids, level="failed" if expected else "warning")
+    else:
+        dns_ids[key] = number
+    details = {"id": dns.id, "qr": dns.qr, "questions": dns.qdcount, "answers": dns.ancount}
+    if dns.qdcount and dns.qd:
+        details["name"] = dns.qd[0].qname.decode("ascii", "replace")[:254]
+    if dns.ancount and dns.an:
+        details["answer"] = str(getattr(dns.an[0], "rdata", ""))[:254]
+    row["protocol"] = "DNS"
+    row["layers"]["DNS"] = details
+
+
+def _verify_echo(row: dict, payload: bytes, echoes: dict, expected: SessionSpec | None, checks: _Checks) -> None:
+    icmp = row["layers"]["ICMP"]
+    if "id" not in icmp:
+        return
+    number = row["index"]
+    request = icmp["type"] in (8, 128)
+    row["direction"] = "c2s" if request else "s2c"
+    key = (_flow_key(row), icmp["id"], icmp["seq"])
+    if request:
+        echoes[key] = (row["src"], payload)
+    elif key in echoes:
+        source, original = echoes[key]
+        checks.check(number, "icmp.echo.direction", source, row["dst"], "回显应答的目标地址应为请求源地址")
+        checks.check(number, "icmp.echo.data", "请求载荷原样返回", len(payload), "核对回显请求与应答载荷",
+                     valid=payload == original)
+    elif expected and expected.reply and expected.icmp_type in (None, 8, 128):
+        checks.add("failed", number, "icmp.echo.id", "匹配请求", icmp["id"], "未匹配到回显请求", "核对请求和应答的地址、标识符及序号")
+
+
+def _tshark_path() -> str | None:
+    # Avoid repeating the full Windows PATH search for every row in a batch.
+    return _find_tshark(os.environ.get("PATH", ""), int(time.monotonic() // 60))
+
+
+@lru_cache(maxsize=2)
+def _find_tshark(search_path: str, _minute: int) -> str | None:
+    binary = shutil.which("tshark", path=search_path)
+    if binary:
+        return binary
+    if os.name == "nt":
+        # Wireshark registers its App Path even when a custom location is not on PATH.
+        import winreg
+
+        app_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Wireshark.exe"
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(root, app_path) as key:
+                    location, _ = winreg.QueryValueEx(key, "")
+                program = Path(os.path.expandvars(location.strip('"')))
+                if program.is_absolute() and program.with_name("tshark.exe").is_file():
+                    return str(program.with_name("tshark.exe"))
+            except (OSError, ValueError, AttributeError):
+                continue
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        if os.getenv(key):
+            candidate = Path(os.environ[key]) / "Wireshark" / "tshark.exe"
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+@lru_cache(maxsize=4)
+def _tshark_version(binary: str) -> dict:
+    try:
+        result = subprocess.run([binary, "--version"], capture_output=True, timeout=4,
+                                encoding="utf-8", errors="replace", check=False)
+        version = result.stdout.partition("\n")[0].strip()
+        return {"available": result.returncode == 0 and bool(version), "version": version,
+                "reason": result.stderr[:512].strip()}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"available": False, "version": None, "reason": "tshark 版本检测失败或超时"}
+
+
+def tshark_info() -> dict:
+    binary = _tshark_path()
+    if not binary:
+        return {"available": False, "version": None, "reason": "本机未检测到 tshark"}
+    return dict(_tshark_version(binary))
+
+
+def _external(path: Path, requested: bool, checks: _Checks, count: int) -> dict:
+    result = {**tshark_info(), "requested": requested, "args": [], "exit_code": None}
+    binary = _tshark_path() if requested and result["available"] else None
+    if not binary or checks.counts["failed"]:
+        if not requested:
+            reason = "本次未选择 tshark 增强验证"
+        elif not binary:
+            reason = result["reason"] or "本机未检测到 tshark"
+        else:
+            reason = "本地校验失败，跳过增强验证"
+        checks.add("skipped", None, "tshark", "可选增强验证", None, reason)
+        return result
+    args = ["-n", "-r", str(path.resolve()), "-T", "fields", "-e", "frame.number", "-e", "_ws.col.Protocol"]
+    result["args"] = ["tshark", "-n", "-r", path.name, *args[3:]]
+    try:
+        completed = subprocess.run([binary, *args], capture_output=True, timeout=15,
+                                   encoding="utf-8", errors="replace", check=False)
+        rows = completed.stdout.splitlines()
+        protocols = sorted({line.partition("\t")[2] for line in rows})
+        result.update(exit_code=completed.returncode, protocols=protocols, packet_count=len(rows),
+                      stderr=completed.stderr.replace(str(path.resolve()), path.name)[:1024])
+        checks.check(None, "tshark.exit_code", 0, completed.returncode, "检查 tshark 错误输出")
+        checks.check(None, "tshark.packet_count", count, len(rows), "核对两种解析器的读包数量")
+    except (OSError, subprocess.TimeoutExpired):
+        checks.add("warning", None, "tshark", "成功运行", "失败或超时", "外部工具未完成", "检查本机 tshark 安装")
+    return result
+
+
+def _verify_expected(path_frames: list[bytes], rows: list[dict], spec: SessionSpec, checks: _Checks) -> None:
+    """Compare generated records with the user's snapshot in addition to wire checks."""
+    reference = build_packets(spec)
+    overrides = {item.index: item for item in spec.overrides}
+    checks.check(None, "scenario.packet_count", len(reference), len(rows), "检查文件完整性、分段和协议模板")
+    for row, raw, packet in zip(rows, path_frames, reference):
+        number = row["index"]
+        for field_name in ("src", "dst"):
+            checks.check(number, f"scenario.ether.{field_name}", getattr(packet, field_name).lower(),
+                         row["layers"]["Ethernet"][field_name], "校对 Ethernet 地址与场景配置")
+        vlan = row["layers"].get("VLAN", {})
+        checks.check(number, "scenario.vlan.id", spec.vlan, vlan.get("id"), "核对 VLAN ID")
+        if spec.vlan is not None:
+            checks.check(number, "scenario.vlan.priority", spec.vlan_priority, vlan.get("priority"), "核对 VLAN 优先级")
+        ip = packet.getlayer(IP) or packet.getlayer(IPv6)
+        if ip is not None:
+            for field_name in ("src", "dst"):
+                checks.check(number, f"scenario.ip.{field_name}", getattr(ip, field_name),
+                             row[field_name], "校对 IP 场景配置")
+            transport = ip.payload
+            if isinstance(transport, (TCP, UDP)):
+                port_overrides = overrides.get(number)
+                server_field = "sport" if row["direction"] == "s2c" else "dport"
+                for field_name in ("sport", "dport"):
+                    port = getattr(transport, field_name)
+                    specified = port_overrides and getattr(port_overrides, field_name) is not None
+                    if spec.seed is not None or spec.client_port or field_name == server_field or specified:
+                        checks.check(number, f"scenario.{field_name}", port, row[field_name], "核对请求和响应端口")
+            if isinstance(transport, TCP):
+                tcp = row["layers"].get("TCP", {})
+                checks.check(number, "scenario.tcp.window", transport.window, tcp.get("window"), "核对 TCP 窗口")
+                checks.check(number, "scenario.tcp.flags", str(transport.flags), row["flags"], "核对 TCP 标志位")
+        if spec.seed is not None:
+            data = bytes(packet)
+            if data != raw:
+                # Report offsets, never repeat credentials or untrusted payloads in errors.
+                offset = next((n for n, (a, b) in enumerate(zip(data, raw)) if a != b), min(len(data), len(raw)))
+                checks.add("failed", number, "scenario.bytes", len(data), len(raw),
+                           f"第 {offset + 1} 个字节与配置不一致", "核对网络地址、端口、协议字段及载荷")
+            else:
+                checks.add("passed", number, "scenario.bytes", len(data), len(raw), "实际帧与生成配置一致")
+        if spec.start_time is not None:
+            checks.check(number, "scenario.time", round(float(packet.time) * 1_000_000),
+                         round(row["time"] * 1_000_000), "核对起始时间和包间隔")
+
+
+def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_tshark: bool = False) -> ValidationReport:
+    """Validate on-disk bytes, returning a JSON-serializable report even for broken files."""
+    path = Path(path)
+    checks = _Checks()
+    rows, raw_frames = [], []
+    origins = {}
+    dns_ids = {}
+    echoes = {}
+    streams: dict[tuple, _Connection] = {}
+    try:
+        for number, stamp, raw in _records(path, checks):
+            try:
+                frame = Ether(raw)
+                row = _summary(number, stamp, rows[0]["time"] if rows else stamp, raw, frame)
+                payload = _verify_frame(raw, row, checks)
+                key = _flow_key(row)
+                endpoint = row["src"], row["sport"]
+                if row["flags"] == "S" and key in streams:
+                    streams.pop(key).finish(checks, expected)
+                    origins.pop(key, None)
+                if origins.setdefault(key, endpoint) != endpoint:
+                    row["direction"] = "s2c"
+                if payload is not None and "TCP" in row["layers"]:
+                    streams.setdefault(key, _Connection()).consume(row, payload, checks, generated=expected is not None)
+                elif payload is not None and "UDP" in row["layers"]:
+                    _verify_udp(row, payload, expected, checks, dns_ids)
+                elif payload is not None and "ICMP" in row["layers"]:
+                    _verify_echo(row, payload, echoes, expected, checks)
+                rows.append(row)
+                raw_frames.append(raw)
+            except (ValueError, TypeError, AttributeError, IndexError, KeyError, struct.error,
+                    RecursionError, Scapy_Exception, OverflowError, OSError) as exc:
+                checks.add("failed", number, "record.decode", "可解析", type(exc).__name__,
+                           "无法解析数据帧", "检查协议首部与包长度")
+                break
+    except OSError as exc:
+        checks.add("failed", None, "pcap.read", "可读", type(exc).__name__, "文件读取失败", "检查文件及读取权限")
+    for stream in streams.values():
+        stream.finish(checks, expected)
+    checks.check(None, "pcap.packet_count", "> 0", len(rows), "选择包含 Ethernet 帧的文件", valid=bool(rows))
+    if expected and rows:
+        _verify_expected(raw_frames, rows, expected, checks)
+    external = _external(path, use_tshark, checks, len(rows))
+    for row in rows:
+        row["status"] = checks.statuses.get(row["index"], "passed")
+    passed = checks.counts["failed"] == 0
+    status = "passed" if passed else "failed"
+    if passed and checks.counts["warning"]:
+        status = "warning"
+    return {
+        "status": status, "passed": passed, "counts": checks.counts, "packet_count": len(rows),
+        "packets": rows, "checks": checks.rows, "tshark": external,
+    }
+
+
+def report_markdown(report: dict) -> str:
+    def escape(value):
+        if value is None:
+            return "—"
+        text = html.escape(str(value)).replace("\r", " ").replace("\n", " ")
+        return re.sub(r"([\\|\[\]_*\x60])", r"\\\1", text)
+
+    counts = report["counts"]
+    lines = [
+        "# PCAP 验证报告", "",
+        f"共 {report['packet_count']} 个包，验证状态为 {report['status']}。",
+        f"通过 {counts['passed']} 项，警告 {counts['warning']} 项，失败 {counts['failed']} 项，未检查 {counts['skipped']} 项。",
+        "", "同类通过项展示首个记录，统计按实际检查次数计算。", "",
+        "| 包号 | 字段 | 状态 | 预期 | 实际 | 说明 | 建议 |", "|---|---|---|---|---|---|---|",
+    ]
+    for item in report["checks"]:
+        values = [item[key] for key in ("packet", "field", "status", "expected", "actual", "message", "suggestion")]
+        lines.append("| " + " | ".join(map(escape, values)) + " |")
+    return "\n".join(lines) + "\n"

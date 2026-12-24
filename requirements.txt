@@ -1,0 +1,2 @@
+scapy>=2.6,<3
+-r backend/requirements.txt

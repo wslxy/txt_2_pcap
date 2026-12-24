@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8,<10
+httpx2>=2.0,<3
+starlette>=1.11,<2

@@ -1,0 +1,11 @@
+request_headers,request_body,response_headers,response_body
+"GET /welcome HTTP/1.1
+Host: 203.0.113.10:8080
+Accept: text/plain",,"HTTP/1.1 200 OK
+Content-Type: text/plain
+Content-Length: 5",hello
+"POST /notes HTTP/1.1
+Host: 203.0.113.11
+Content-Type: text/plain
+Content-Length: 6",你好,"HTTP/1.1 201 Created
+Content-Length: 0",
