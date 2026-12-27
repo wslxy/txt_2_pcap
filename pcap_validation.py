@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from statistics import median
 from typing import Iterable, Literal, TypedDict
 
 from scapy.error import Scapy_Exception
@@ -33,6 +34,10 @@ _MAGIC = {
     b"\xd4\xc3\xb2\xa1": ("<", 1_000_000), b"\xa1\xb2\xc3\xd4": (">", 1_000_000),
     b"\x4d\x3c\xb2\xa1": ("<", 1_000_000_000), b"\xa1\xb2\x3c\x4d": (">", 1_000_000_000),
 }
+
+# NULL/LOOP use BSD address families. The local socket.AF_INET6 may refer
+# to a different protocol in a capture, notably 23 (IPX) on Windows hosts.
+_LOOPBACK_VERSIONS = {2: 4, 24: 6, 28: 6, 30: 6}
 
 _IPV6_EXTENSION_NAMES = {
     0: "Hop-by-Hop",
@@ -101,6 +106,7 @@ class ValidationReport(TypedDict):
     semantic_status: str
     scope_warnings: list[str]
     external_mismatches: list[dict]
+    capture_summary: dict
 
 
 class _Checks:
@@ -108,7 +114,9 @@ class _Checks:
 
     def __init__(self) -> None:
         self.rows = []
+        self.timestamps_ns: dict[int, int] = {}
         self.format = "pcap"
+        self.linktype = 1
         self.unchecked = set()
         self.wire_failures = 0
         self.success = set()
@@ -143,6 +151,25 @@ class _Checks:
         return ok
 
 
+def _loopback_header(raw: bytes, number: int, endian: str, checks: _Checks) -> dict | None:
+    # LINKTYPE_NULL uses the writer's host order. LINKTYPE_LOOP always uses network order.
+    order = endian if checks.linktype == 0 else ">"
+    family = struct.unpack_from(order + "I", raw)[0]
+    version = _LOOPBACK_VERSIONS.get(family)
+    if not checks.check(number, "record.loopback_family", "AF_INET (2) / AF_INET6 (24, 28, 30)", family,
+                        "暂不支持此回环地址族，请核对 BSD 地址族编号与字节序", valid=version is not None):
+        return None
+    minimum = 20 if version == 4 else 40
+    if not checks.check(number, "ip.available", f">= {minimum}", len(raw) - 4,
+                        "回环帧的 IP 首部被截断", valid=len(raw) >= 4 + minimum):
+        return None
+    if not checks.check(number, "record.loopback_version", version, raw[4] >> 4,
+                        "核对回环地址族与 IP 版本"):
+        return None
+    return {"linktype": checks.linktype, "family": family, "header_length": 4,
+            "byte_order": "little" if order == "<" else "big"}
+
+
 def _records(path: Path, checks: _Checks):
     size = path.stat().st_size
     if not checks.check(None, "pcap.size", f"24..{MAX_CAPTURE_SIZE}", size,
@@ -153,18 +180,21 @@ def _records(path: Path, checks: _Checks):
         magic = header[:4]
         if magic == PCAPNG:
             checks.format = "pcapng"
-            previous = None
+            previous_ns = None
             seen = {}
             number = 0
             try:
                 for number, stamp, frame, metadata in ng_records(path):
                     if stamp is None:
                         checks.add("skipped", number, "pcapng.timestamp", "时间戳", None, "简单包块未携带时间戳")
-                        stamp = previous or 0.0
-                    elif previous is not None:
-                        checks.check(number, "record.timestamp_order", f">= {previous}", stamp,
-                                     "核对接口时钟和包时间顺序", valid=stamp >= previous)
-                    previous = stamp
+                        stamp = (previous_ns or 0) / 1e9
+                    else:
+                        ticks = int(metadata["timestamp_ns"])
+                        if previous_ns is not None:
+                            checks.check(number, "record.timestamp_order", f">= {previous_ns} ns", f"{ticks} ns",
+                                         "核对接口时钟和包时间顺序", valid=ticks >= previous_ns)
+                        previous_ns = ticks
+                        checks.timestamps_ns[number] = ticks
                     digest = hashlib.sha256(frame).digest()
                     if digest in seen:
                         checks.add("warning", number, "record.duplicate", "唯一帧", seen[digest], "相同帧字节重复出现")
@@ -179,10 +209,14 @@ def _records(path: Path, checks: _Checks):
         endian, scale = _MAGIC[magic]
         major, minor, _, _, snaplen, linktype = struct.unpack(endian + "HHIIII", header[4:])
         checks.check(None, "pcap.version", "2.4", f"{major}.{minor}", "检查 PCAP 全局头")
-        if not checks.check(None, "pcap.linktype", 1, linktype, "请选择 Ethernet 链路类型的抓包"):
+        checks.linktype = linktype
+        if not checks.check(None, "pcap.linktype", "Ethernet (1) / NULL (0) / LOOP (108)", linktype,
+                            "请选择以太网或回环链路类型的抓包", valid=linktype in (1, 0, 108)):
             return
-        checks.check(None, "pcap.snaplen", "14..16777216", snaplen,
-                     "检查抓包长度限制", valid=14 <= snaplen <= MAX_CAPTURE_SIZE)
+        minimum = 14 if linktype == 1 else 4
+        maximum = min(snaplen, 65535 if linktype == 1 else 4 + 40 + 65535)
+        checks.check(None, "pcap.snaplen", f"{minimum}..{MAX_CAPTURE_SIZE}", snaplen,
+                     "检查抓包长度限制", valid=minimum <= snaplen <= MAX_CAPTURE_SIZE)
         previous = -1
         seen = {}
         for number in range(1, MAX_PACKETS + 2):
@@ -201,8 +235,8 @@ def _records(path: Path, checks: _Checks):
             checks.check(number, "record.timestamp_order", f">= {previous / scale}", stamp / scale,
                          "校正包时间顺序", valid=stamp >= previous)
             previous = stamp
-            if not checks.check(number, "record.captured_length", f"14..{min(snaplen, 65535)}", length,
-                                "检查记录长度与 SnapLen", valid=14 <= length <= min(snaplen, 65535)):
+            if not checks.check(number, "record.captured_length", f"{minimum}..{maximum}", length,
+                                "检查记录长度与 SnapLen", valid=minimum <= length <= maximum):
                 break
             checks.check(number, "record.wire_length", wirelen, length, "请以完整包长重新抓取")
             frame = source.read(length)
@@ -214,14 +248,30 @@ def _records(path: Path, checks: _Checks):
                            "与较早的帧字节完全相同", "确认是否属于合法重传")
             else:
                 seen[digest] = number
-            yield number, stamp / scale, frame, None
+            metadata = None
+            if linktype != 1:
+                metadata = _loopback_header(frame, number, endian, checks)
+                if metadata is None:
+                    break
+            checks.timestamps_ns[number] = stamp * (1_000_000_000 // scale)
+            yield number, stamp / scale, frame, metadata
 
 
-def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet) -> dict:
-    layers = {"Ethernet": {"src": frame.src, "dst": frame.dst, "type": f"0x{frame.type:04x}"}}
-    if Dot1Q in frame:
+def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet,
+             loopback: dict | None = None) -> dict:
+    if loopback is not None:
+        layers = {"Loopback": loopback}
+        outer = frame
+        network_offset = 4
+    else:
+        layers = {"Ethernet": {"src": frame.src, "dst": frame.dst, "type": f"0x{frame.type:04x}"}}
+        outer = frame.payload
+        network_offset = 14
+    if isinstance(outer, Dot1Q):
         tag = frame[Dot1Q]
         layers["VLAN"] = {"id": tag.vlan, "priority": tag.prio, "type": f"0x{tag.type:04x}"}
+        outer = outer.payload
+        network_offset += 4
     row = {
         "index": index, "time": stamp, "relative_time": round(stamp - initial, 9),
         "src": frame.src, "dst": frame.dst, "sport": None, "dport": None, "direction": "c2s",
@@ -230,9 +280,6 @@ def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet
         "ascii": "".join(chr(b) if 32 <= b <= 126 else "." for b in raw),
         "layers": layers, "status": "passed",
     }
-    outer = frame.payload
-    if isinstance(outer, Dot1Q):
-        outer = outer.payload
     if isinstance(outer, ARP):
         # Unrecognised ARP address sizes are returned as bytes by Scapy.
         arp = {key: str(getattr(outer, key)) for key in ("psrc", "pdst", "hwsrc", "hwdst")}
@@ -245,6 +292,7 @@ def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet
     if isinstance(outer, IP):
         layers["IPv4"] = {
             "src": outer.src, "dst": outer.dst, "ttl": outer.ttl, "protocol": outer.proto,
+            "id": outer.id, "flags": str(outer.flags), "fragment_offset": outer.frag,
             "header_length": outer.ihl * 4, "total_length": outer.len, "checksum": outer.chksum,
         }
     else:
@@ -255,23 +303,22 @@ def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet
     transport = outer.payload
     if isinstance(outer, IPv6):
         try:
-            next_header, offset, extensions, error = _ipv6_chain(raw, 14 + (4 if Dot1Q in frame else 0))
+            next_header, offset, extensions, error = _ipv6_chain(raw, network_offset)
             layers["IPv6"]["extensions"] = extensions
-            layers["IPv6"]["header_length"] = offset - (14 + (4 if Dot1Q in frame else 0))
+            layers["IPv6"]["header_length"] = offset - network_offset
             layers["IPv6"]["next_header"] = next_header
             if error:
                 layers["IPv6"]["extension_error"] = error
             # Let Scapy decode transport if the extension chain ends in a known layer.
-            candidate = frame.payload
-            if Dot1Q in frame:
-                candidate = candidate.payload
-            candidate = candidate.payload
+            candidate = outer.payload
             for _ in extensions:
                 candidate = candidate.payload if hasattr(candidate, "payload") else candidate
             if next_header == 6 and TCP in candidate:
                 transport = candidate[TCP]
             elif next_header == 17 and UDP in candidate:
                 transport = candidate[UDP]
+            elif next_header == 58 and not error:
+                transport = candidate
         except (IndexError, TypeError, ValueError, struct.error):
             layers["IPv6"]["extension_error"] = "IPv6 扩展首部无法解析"
     if isinstance(transport, (TCP, UDP)):
@@ -281,9 +328,13 @@ def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet
             layers["TCP"] = {
                 "sport": transport.sport, "dport": transport.dport, "flags": str(transport.flags),
                 "seq": transport.seq, "ack": transport.ack, "window": transport.window,
+                "mss": next((v for k, v in transport.options if k == "MSS" and isinstance(v, int)), None),
                 "header_length": transport.dataofs * 4, "checksum": transport.chksum,
                 "options": ", ".join(f"{name}={value}" for name, value in transport.options),
             }
+            for name, value in transport.options:
+                if name == "Timestamp" and isinstance(value, tuple) and len(value) == 2:
+                    layers["TCP"].update(tsval=value[0], tsecr=value[1])
         else:
             row.update(protocol="UDP")
             layers["UDP"] = {
@@ -299,7 +350,9 @@ def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet
         elif data and re.match(rb"(?:HTTP/1\.[01] |\S+ \S+ HTTP/1\.[01])", data):
             row["protocol"] = "HTTP"
             layers["HTTP"] = {"start_line": data[:256].split(b"\r\n", 1)[0].decode("utf-8", "replace")}
-    elif getattr(outer, "proto" if isinstance(outer, IP) else "nh") in (1, 58) and hasattr(transport, "code"):
+    elif hasattr(transport, "code") and (
+        (isinstance(outer, IP) and outer.proto == 1) or layers.get("IPv6", {}).get("next_header") == 58
+    ):
         row.update(protocol="ICMP", payload_length=max(0, len(bytes(transport)) - 8))
         layers["ICMP"] = {"type": transport.type, "code": transport.code,
                           "checksum": getattr(transport, "cksum" if isinstance(outer, IPv6) else "chksum", None)}
@@ -335,8 +388,14 @@ def _u16(data: bytes, offset: int) -> int:
     return struct.unpack_from("!H", data, offset)[0]
 
 
-def _verify_frame(raw: bytes, row: dict, checks: _Checks, fragments: Fragments | None = None) -> bytes | None:
-    """Use the raw record, independent of inferred Scapy fields and protocol labels."""
+def _decode_frame(raw: bytes, loopback: dict | None) -> Packet:
+    if loopback is None:
+        return Ether(raw)
+    decoder = IP if _LOOPBACK_VERSIONS[loopback["family"]] == 4 else IPv6
+    return decoder(raw[4:])
+
+
+def _verify_ethernet(raw: bytes, row: dict, checks: _Checks) -> tuple[int, int] | None:
     i = row["index"]
     layers = row["layers"]
     offset = 14
@@ -355,6 +414,22 @@ def _verify_frame(raw: bytes, row: dict, checks: _Checks, fragments: Fragments |
     if not checks.check(i, "ether.type", "IPv4 / IPv6 / ARP", hex(kind), "请使用受支持的链路层协议",
                         valid=kind in (0x800, 0x86DD, 0x806)):
         return None
+    return offset, kind
+
+
+def _verify_frame(raw: bytes, row: dict, checks: _Checks, fragments: Fragments | None = None) -> bytes | None:
+    """Use the raw record, independent of inferred Scapy fields and protocol labels."""
+    i = row["index"]
+    layers = row["layers"]
+    loopback = layers.get("Loopback")
+    if loopback is not None:
+        offset = 4
+        kind = 0x800 if _LOOPBACK_VERSIONS[loopback["family"]] == 4 else 0x86DD
+    else:
+        network = _verify_ethernet(raw, row, checks)
+        if network is None:
+            return None
+        offset, kind = network
     ip = raw[offset:]
     if kind == 0x806:
         if not checks.check(i, "arp.header", "Ethernet / IPv4", ip[:6].hex(), "检查 ARP 地址类型及长度",
@@ -386,14 +461,15 @@ def _verify_frame(raw: bytes, row: dict, checks: _Checks, fragments: Fragments |
     minimum = 40 if ipv6 else 20
     if not checks.check(i, "ip.available", f">= {minimum}", len(ip), "IP 首部被截断", valid=len(ip) >= minimum):
         return None
-    checks.check(i, "ip.version", 6 if ipv6 else 4, ip[0] >> 4, "核对 EtherType 与 IP 版本")
+    checks.check(i, "ip.version", 6 if ipv6 else 4, ip[0] >> 4, "核对链路层协议标识与 IP 版本")
     size = 40 if ipv6 else (ip[0] & 15) * 4
     total = 40 + _u16(ip, 4) if ipv6 else _u16(ip, 2)
     if not checks.check(i, "ip.header_length", f"{minimum}..{len(ip)}", size,
                         "核对 IP 首部长度", valid=minimum <= size <= len(ip)):
         return None
     # Ethernet may pad small packets to 60 bytes (or 64 with an FCS).
-    valid_length = size <= total <= len(ip) and (total == len(ip) or len(raw) in (60, 64))
+    padded = loopback is None and len(raw) in (60, 64)
+    valid_length = size <= total <= len(ip) and (total == len(ip) or padded)
     if not checks.check(i, "ip.total_length", len(ip), total,
                         "核对 IP 长度与帧长度", valid=valid_length):
         return None
@@ -411,7 +487,8 @@ def _verify_frame(raw: bytes, row: dict, checks: _Checks, fragments: Fragments |
             row.update(protocol="IPv4", sport=None, dport=None, flags="", seq=None, ack=None)
             if reconstructed is None:
                 return None
-            complete = _summary(i, row["time"], row["time"], reconstructed, Ether(reconstructed))
+            complete = _summary(i, row["time"], row["time"], reconstructed,
+                                _decode_frame(reconstructed, loopback), loopback)
             content = _verify_frame(reconstructed, complete, checks)
             for field_name in ("protocol", "sport", "dport", "flags", "seq", "ack", "payload_length"):
                 row[field_name] = complete[field_name]
@@ -444,6 +521,10 @@ def _verify_frame(raw: bytes, row: dict, checks: _Checks, fragments: Fragments |
         checks.check(i, "icmp.checksum", 0, checksum((pseudo if ipv6 else b"") + segment), "重新计算 ICMP 校验和")
         if not checks.check(i, "icmp.length", ">= 8", len(segment), "检查 ICMP 长度", valid=len(segment) >= 8):
             return None
+        if "ICMP" not in layers:
+            checks.add("skipped", i, "icmp.header", "可解析的 ICMP 首部", segment[0], "未识别 ICMP 消息类型")
+            return None
+        row["payload_length"] = len(segment) - 8
         if segment[0] in ((128, 129) if ipv6 else (0, 8)):
             checks.check(i, "icmp.echo.code", 0, segment[1], "回显请求和应答的 Code 应为 0")
         return segment[8:]
@@ -515,32 +596,68 @@ def _reassemble(segments: list[tuple[dict, bytes]], start: int | None, checks: _
     return bytes(data)
 
 
+def _opening_syn(flags: str, generated: bool) -> bool:
+    # RFC 3168 permits both ECE and CWR on a SYN negotiating ECN.
+    return flags == "S" or (not generated and flags == "SEC")
+
+
 @dataclass
 class _Connection:
     rows: list[dict] = field(default_factory=list)
     next_seq: list[int | None] = field(default_factory=lambda: [None, None])
     first_seq: list[int | None] = field(default_factory=lambda: [None, None])
     segments: list[list[tuple[dict, bytes]]] = field(default_factory=lambda: [[], []])
-    fin: list[bool] = field(default_factory=lambda: [False, False])
+    # Per direction, preserve the first FIN's position, ACK and any accompanying data.
+    fin: list[tuple[int, int, bytes] | None] = field(default_factory=lambda: [None, None])
     windows: list[int | None] = field(default_factory=lambda: [None, None])
     in_flight: list[int] = field(default_factory=lambda: [0, 0])
     last_ack: list[int | None] = field(default_factory=lambda: [None, None])
     reset: bool = False
 
+    def repeated_syn(self, row: dict) -> bool:
+        # A SYN or SYN-ACK retry does not advance the handshake a second time.
+        keys = ("src", "sport", "flags", "seq", "ack")
+        return len(self.rows) <= 2 and any(
+            not prev["payload_length"] and all(prev[k] == row[k] for k in keys) for prev in self.rows
+        )
+
     def consume(self, row: dict, payload: bytes, checks: _Checks, *, generated: bool) -> None:
         self.rows.append(row)
         reverse = row["direction"] == "s2c"
         number, flags, seq = row["index"], row["flags"], row["seq"]
-        if self.reset or (self.fin[reverse] and payload):
-            checks.add("failed", number, "tcp.close", "无后续数据", flags,
-                       "关闭后仍有数据", "检查 FIN 与 RST 后的发送方向")
         if len(self.rows) > 1 and "S" not in flags and "R" not in flags:
             checks.check(number, "tcp.ack_flag", "ACK", flags, "已建立的连接需设置 ACK 标志", valid="A" in flags)
-        if self.rows[0]["flags"] == "S" and len(self.rows) <= 3:
-            expected = [("c2s", "S"), ("s2c", "SA"), ("c2s", "A")][len(self.rows) - 1]
+        closing = self.fin[reverse]
+        if closing and "F" in flags and not generated and not self.reset:
+            position, original_ack, original_data = closing
+            # FIN follows any attached data in sequence space. An old copy may
+            # still acknowledge the peer's pre-FIN sequence, even after half-close.
+            same_position = checks.check(number, "tcp.seq", position, (seq + len(payload)) & MASK32,
+                                         "重传 FIN 必须位于原始 FIN 的序列位置")
+            same_data = checks.check(number, "tcp.close", "原始数据或其后缀", len(payload),
+                                     "重传 FIN 不得增加或更改原始数据", valid=original_data.endswith(payload))
+            latest = self.next_seq[not reverse]
+            valid_ack = checks.check(number, "tcp.ack", latest, row["ack"], "核对重传 FIN 的确认号",
+                                     valid="A" in flags and row["ack"] in (original_ack, latest))
+            if same_position and same_data and valid_ack:
+                checks.add("warning", number, "tcp.retransmission", "单次 FIN", flags, "检测到 FIN 重传")
+            return  # A retry cannot advance the stream or overwrite the newest ACK.
+        if self.reset or (closing and (payload or "F" in flags)):
+            checks.add("failed", number, "tcp.close", "无后续数据或新 FIN", flags,
+                       "关闭后仍有数据或新 FIN", "检查 FIN 与 RST 后的发送方向")
+        opening = self.rows[0]["flags"]
+        if _opening_syn(opening, generated) and len(self.rows) <= 3:
+            expected = [("c2s", opening), ("s2c", "SA"), ("c2s", "A")][len(self.rows) - 1]
             if "R" not in flags:
+                # An uploaded handshake may carry the first data with its ACK.
+                allowed = {expected[1]}
+                if not generated and len(self.rows) == 2 and opening == "SEC":
+                    allowed.add("SAE")
+                if not generated and len(self.rows) == 3 and payload:
+                    allowed.add("PA")
                 checks.check(number, "tcp.handshake", " ".join(expected), row["direction"] + " " + flags,
-                             "核对 SYN、SYN-ACK、ACK 顺序与方向")
+                             "核对 SYN、SYN-ACK、ACK 顺序与方向",
+                             valid=row["direction"] == expected[0] and flags in allowed)
         next_seq = self.next_seq[reverse]
         if "S" in flags and not payload:
             self.first_seq[reverse] = (seq + 1) & MASK32
@@ -570,13 +687,13 @@ class _Connection:
         end = (seq + len(payload) + int("S" in flags) + int("F" in flags)) & MASK32
         if next_seq is None or _sequence_delta(end, next_seq) > 0:
             self.next_seq[reverse] = end
-        if "F" in flags:
-            self.fin[reverse] = True
+        if "F" in flags and not closing:
+            self.fin[reverse] = ((seq + len(payload)) & MASK32, row["ack"], payload)
         self.reset = "R" in flags
 
     def finish(self, checks: _Checks, expected: SessionSpec | None) -> None:
         first, last = self.rows[0], self.rows[-1]
-        if first["flags"] != "S" or (len(self.rows) < 3 and not self.reset):
+        if not _opening_syn(first["flags"], expected is not None) or (len(self.rows) < 3 and not self.reset):
             checks.add("failed" if expected else "warning", first["index"], "tcp.handshake", "完整握手", "不完整",
                        "未观察到完整握手", "确认抓包是否在会话中途开始")
         if expected:
@@ -611,18 +728,17 @@ class _Connection:
                 group = self.segments[name in {"reply_unit", "value"}]
                 checks.check(group[0][0]["index"], "scenario.modbus." + name, want, actual, "核对 Modbus 参数")
         if not application:
-            if b"Sec-WebSocket-Key:" in request and b"101 Switching Protocols" in response:
-                application = "websocket"
-            elif b" HTTP/1." in request[:8192] or response.startswith(b"HTTP/1."):
+            # The status code selects the upgrade, not the optional HTTP reason phrase.
+            if re.match(rb"HTTP/1\.[01] 101(?:[ \t]|\r\n)", response):
+                if _websocket_stream(checks, self.segments, request, response):
+                    return
+            if b" HTTP/1." in request[:8192] or response.startswith(b"HTTP/1."):
                 application = "http"
             elif request.startswith(b"\x10") and b"MQTT" in request[:12]:
                 application = "mqtt"
             elif len(request) == 12 and request[2:6] == b"\x00\x00\x00\x06" and request[7] == 3:
                 application = "modbus"
-        if application not in {"http", "mqtt", "modbus", "websocket"}:
-            return
-        if application == "websocket":
-            _websocket_stream(checks, self.segments, request, response)
+        if application not in {"http", "mqtt", "modbus"}:
             return
         if application == "http":
             _http_stream(checks, self.segments, request, response, expected)
@@ -751,115 +867,188 @@ _WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 def _ws_headers(data: bytes) -> tuple[bytes, dict[str, str], int]:
     end = data.find(b"\r\n\r\n")
-    if end < 0:
+    if end < 0 or end > 65535:
         return data, {}, len(data)
     header = data[:end + 4]
-    lines = header.decode("iso-8859-1", "replace").split("\r\n")
-    fields = {}
-    for line in lines[1:]:
+    fields: dict[str, list[str]] = {}
+    for line in header[:end].decode("latin-1").split("\r\n")[1:]:
         key, sep, value = line.partition(":")
         if sep:
-            fields[key.strip().lower()] = value.strip()
-    return header, fields, end + 4
+            # Only HTTP optional whitespace may be stripped from a nonce or digest.
+            fields.setdefault(key.lower(), []).append(value.strip(" \t"))
+    # List headers may be repeated. Duplicate singletons become invalid values.
+    return header, {key: ", ".join(values) for key, values in fields.items()}, end + 4
 
 
 def _websocket_stream(checks, segments, request: bytes, response: bytes) -> bool:
-    """Validate a WebSocket upgrade and RFC 6455 frames on both directions."""
-    req_header, req_fields, req_end = _ws_headers(request)
-    rsp_header, rsp_fields, rsp_end = _ws_headers(response)
-    if not (req_header.startswith(b"GET ") and rsp_header.startswith(b"HTTP/1.1 101")):
+    """Check an HTTP 101 upgrade and parse RFC 6455 frames in each reassembled stream."""
+    from bisect import bisect_right
+    from codecs import getincrementaldecoder
+
+    req, client, req_end = _ws_headers(request)
+    rsp, server, rsp_end = _ws_headers(response)
+
+    def has_token(fields, name, token):
+        return any(part.strip(" \t").lower() == token for part in fields.get(name, "").split(","))
+
+    if not ("sec-websocket-key" in client or "sec-websocket-accept" in server
+            or any(has_token(fields, "upgrade", "websocket") for fields in (client, server))):
         return False
-    upgrade = req_fields.get("upgrade", "").lower() == "websocket" and rsp_fields.get("upgrade", "").lower() == "websocket"
-    connection = "upgrade" in req_fields.get("connection", "").lower() and "upgrade" in rsp_fields.get("connection", "").lower()
-    key = req_fields.get("sec-websocket-key", "").encode("ascii", "ignore")
-    try:
-        decoded = base64.b64decode(key, validate=True)
-    except (ValueError, base64.binascii.Error):
-        decoded = b""
-    accept = base64.b64encode(hashlib.sha1(key + _WS_GUID).digest()).decode("ascii") if key else ""
-    checks.check(segments[0][0][0]["index"], "websocket.upgrade", True, upgrade and connection,
-                 "检查 Upgrade 和 Connection 首部")
-    checks.check(segments[0][0][0]["index"], "websocket.key", 16, len(decoded),
-                 "Sec-WebSocket-Key 必须是 16 字节随机值", valid=len(decoded) == 16)
-    checks.check(segments[1][0][0]["index"] if segments[1] else segments[0][0][0]["index"],
-                 "websocket.accept", accept, rsp_fields.get("sec-websocket-accept", ""),
-                 "按 RFC 6455 校验 Sec-WebSocket-Accept", valid=bool(accept))
-    _http(checks, segments[0][0][0]["index"], req_header, False, False)
-    if segments[1]:
-        _http(checks, segments[1][0][0]["index"], rsp_header, True, False)
+    if not request or not response:
+        checks.add("skipped", None, "websocket.handshake", "完整握手", "单向数据",
+                   "缺少握手的一侧，无法校验 WebSocket 连接")
+        return True
 
-    def row_for(group, offset):
-        if not group:
-            return None
+    def locate(group):
+        # Match _reassemble's order and discard already covered retransmitted prefixes.
         anchor = group[0][0]["seq"]
-        for row, chunk in group:
-            start = _sequence_delta(row["seq"], anchor)
-            if start <= offset < start + len(chunk):
-                return row
-        return group[0][0]
+        ordered = sorted(group, key=lambda item: _sequence_delta(item[0]["seq"], anchor))
+        origin = ordered[0][0]["seq"]
+        ends, rows = [], []
+        for row, chunk in ordered:
+            end = _sequence_delta(row["seq"], origin) + len(chunk)
+            if not ends or end > ends[-1]:
+                ends.append(end)
+                rows.append(row)
+        return lambda offset: rows[bisect_right(ends, offset)]
 
-    def parse_frames(group, data, start, client):
-        cursor = start
-        offset = start
-        fragmented = None
+    req_row, rsp_row = map(locate, segments)
+    for header, fields, row_for, reverse in ((req, client, req_row, False), (rsp, server, rsp_row, True)):
+        row = row_for(0)
+        row["layers"]["HTTP"] = _http(checks, row["index"], header, reverse, False)
+        row["protocol"] = "HTTP"
+        valid = (header.startswith(b"HTTP/1.1 101") if reverse else
+                 bool(re.match(rb"GET [^\s]+ HTTP/1\.1\r\n", header)))
+        valid = valid and has_token(fields, "upgrade", "websocket") and has_token(fields, "connection", "upgrade")
+        checks.check(row["index"], "websocket.upgrade", True, valid,
+                     "核对 HTTP/1.1 GET、101 状态码及 Upgrade 和 Connection 的独立标记")
+
+    def header_packet(header, row_for, name):
+        pos = header.lower().find(b"\r\n" + name + b":")
+        return row_for(pos + 2 if pos >= 0 else 0)["index"]
+
+    version = client.get("sec-websocket-version", "")
+    if version != "13":
+        unsupported = version.isascii() and version.isdecimal()
+        checks.add("skipped" if unsupported else "failed",
+                   header_packet(req, req_row, b"sec-websocket-version"), "websocket.version",
+                   "13", version[:32] or "缺失", "仅支持 WebSocket 版本 13，请核对 Sec-WebSocket-Version")
+        if unsupported:
+            return True
+
+    key = client.get("sec-websocket-key", "")
+    try:
+        decoded = base64.b64decode(key, validate=True) if len(key) == 24 else b""
+    except ValueError:
+        decoded = b""
+    valid_key = len(decoded) == 16 and base64.b64encode(decoded).decode("ascii") == key
+    checks.check(header_packet(req, req_row, b"sec-websocket-key"), "websocket.key", 16,
+                 len(decoded) if valid_key else "编码或长度无效", "Sec-WebSocket-Key 应为 16 字节的 ASCII Base64 编码")
+    if valid_key:
+        digest = hashlib.sha1(key.encode("ascii") + _WS_GUID, usedforsecurity=False).digest()
+        accept = base64.b64encode(digest).decode("ascii")
+        received = server.get("sec-websocket-accept", "")
+        checks.check(header_packet(rsp, rsp_row, b"sec-websocket-accept"), "websocket.accept", accept,
+                     received[:128], "按 RFC 6455 核对 Sec-WebSocket-Accept", valid=received == accept)
+    else:
+        checks.add("skipped", rsp_row(0)["index"], "websocket.accept", "有效的握手密钥", "密钥无效",
+                   "无法根据无效密钥验证握手应答")
+
+    extensions = server.get("sec-websocket-extensions", "")
+    if extensions:
+        checks.add("skipped", header_packet(rsp, rsp_row, b"sec-websocket-extensions"), "websocket.extensions",
+                   "无扩展", extensions[:128], "已协商 WebSocket 扩展，仅检查帧边界、掩码和控制帧，未解码扩展载荷")
+
+    def parse_frames(data, cursor, row_for, from_client):
+        if cursor == len(data):
+            return
+        first_packet = row_for(cursor)["index"]
+        failed_before = checks.counts["failed"]
+        fragmented = decoder = None
         frame_count = 0
         while cursor < len(data):
-            frame_count += 1
-            if frame_count > 4096 or len(data) - cursor < 2:
-                checks.add("failed", group[0][0]["index"], "websocket.frame", "完整帧", "截断", "WebSocket 帧首部不完整", "检查抓包是否截断")
+            row = row_for(cursor)
+            number = row["index"]
+            if frame_count >= 4096:
+                checks.add("skipped", number, "websocket.limit", 4096, ">4096", "单方向帧数超过解析上限")
                 return
-            first, second = data[cursor], data[cursor + 1]
-            fin, opcode, masked, length = bool(first & 0x80), first & 0x0F, bool(second & 0x80), second & 0x7F
+            if len(data) - cursor < 2:
+                checks.add("failed", number, "websocket.frame", "完整帧头", "截断", "WebSocket 帧首部不完整",
+                           "检查抓包是否截断")
+                return
+            first, second = data[cursor:cursor + 2]
+            fin, opcode = bool(first & 0x80), first & 0x0F
+            masked, length = bool(second & 0x80), second & 0x7F
             pos = cursor + 2
-            if length == 126:
-                if len(data) - pos < 2: return
-                length = int.from_bytes(data[pos:pos + 2], "big"); pos += 2
-            elif length == 127:
-                if len(data) - pos < 8: return
-                length = int.from_bytes(data[pos:pos + 8], "big"); pos += 8
-                if length >> 63: length = -1
-            if length < 0 or length > 16 * 1024 * 1024:
-                checks.add("failed", group[0][0]["index"], "websocket.length", "<= 16 MiB", length, "WebSocket 帧长度无效", "限制单帧载荷")
-                return
+            if length >= 126:
+                width, minimum = (2, 126) if length == 126 else (8, 65536)
+                if len(data) - pos < width:
+                    checks.add("failed", number, "websocket.length", width, len(data) - pos,
+                               "WebSocket 扩展长度字段不完整", "检查抓包是否截断")
+                    return
+                length = int.from_bytes(data[pos:pos + width], "big")
+                pos += width
+                if length < minimum or length >> 63:
+                    checks.add("failed", number, "websocket.length", "最短编码且最高保留位为零", length,
+                               "WebSocket 扩展长度编码无效", "核对帧长度编码")
+                    return
             key_len = 4 if masked else 0
             if len(data) - pos < key_len + length:
-                checks.add("failed", group[0][0]["index"], "websocket.frame", "完整载荷", "截断", "WebSocket 帧载荷不完整", "检查抓包是否截断")
+                checks.add("failed", number, "websocket.frame", "完整掩码和载荷", "截断",
+                           "WebSocket 帧载荷不完整", "检查抓包是否截断")
                 return
-            mask = data[pos:pos + 4] if masked else b""; pos += key_len
-            payload = data[pos:pos + length]
-            if masked:
-                payload = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
-            control = opcode >= 8
-            valid_opcode = opcode in (0, 1, 2, 8, 9, 10)
-            checks.check(group[0][0]["index"], "websocket.opcode", "0,1,2,8,9,10", opcode, "检查 WebSocket 操作码", valid=valid_opcode)
-            checks.check(group[0][0]["index"], "websocket.mask", client, masked, "客户端帧必须掩码，服务端帧不应掩码")
-            if control:
-                checks.check(group[0][0]["index"], "websocket.control", "FIN 且 <=125", (fin, length), "控制帧不能分片", valid=fin and length <= 125)
-            if opcode == 0 and fragmented is None:
-                checks.add("failed", group[0][0]["index"], "websocket.continuation", "已有数据帧", "无起始帧", "Continuation 帧顺序无效")
-            if opcode in (1, 2) and fragmented is not None:
-                checks.add("failed", group[0][0]["index"], "websocket.fragmentation", "完成前禁止新数据帧", opcode, "数据帧交错分片", "先结束当前消息")
-            if opcode in (1, 2) and not fin: fragmented = opcode
-            elif opcode == 0 and fin: fragmented = None
-            if opcode == 1:
-                try: payload.decode("utf-8")
-                except UnicodeDecodeError: checks.add("failed", group[0][0]["index"], "websocket.text_utf8", "合法 UTF-8", "invalid", "文本帧编码无效")
-            row = row_for(group, cursor - start)
-            if row is not None:
-                row["protocol"] = "WebSocket"
-                detail = {"fin": fin, "opcode": opcode, "masked": masked, "payload_length": length, "frame_index": frame_count}
-                existing = row["layers"].get("WebSocket")
-                if existing and "frames" in existing:
-                    existing["frames"].append(detail)
-                elif existing:
-                    row["layers"]["WebSocket"] = {**existing, "frames": [existing, detail]}
-                else:
-                    row["layers"]["WebSocket"] = detail
+            mask = data[pos:pos + key_len]
+            pos += key_len
+            checks.check(number, "websocket.mask", from_client, masked, "客户端帧必须掩码，服务端帧不应掩码")
+            if opcode >= 8:
+                checks.check(number, "websocket.control", "FIN 且 <=125", (fin, length),
+                             "控制帧不能分片且载荷不超过 125 字节", valid=fin and length <= 125)
+            if not extensions:
+                checks.check(number, "websocket.rsv", 0, first & 0x70, "未协商扩展时应清零保留位")
+                checks.check(number, "websocket.opcode", "0,1,2,8,9,10", opcode,
+                             "检查 WebSocket 操作码", valid=opcode in (0, 1, 2, 8, 9, 10))
+                if opcode in (1, 2):
+                    if fragmented is not None:
+                        checks.add("failed", number, "websocket.fragmentation", "先结束当前消息", opcode,
+                                   "数据帧交错分片", "先结束当前消息")
+                    fragmented = number
+                    decoder = getincrementaldecoder("utf-8")() if opcode == 1 else None
+                elif opcode == 0 and fragmented is None:
+                    checks.add("failed", number, "websocket.continuation", "已有数据帧", "无起始帧",
+                               "Continuation 帧顺序无效")
+                if opcode in (0, 1, 2):
+                    if decoder is not None:
+                        payload = data[pos:pos + length]
+                        if masked:
+                            payload = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+                        try:
+                            decoder.decode(payload, final=fin)
+                        except UnicodeDecodeError:
+                            checks.add("failed", number, "websocket.text_utf8", "合法 UTF-8", "编码错误",
+                                       "WebSocket 文本消息的 UTF-8 编码无效")
+                            decoder = None
+                    if fin:
+                        fragmented = decoder = None
+            frame_count += 1
+            row["protocol"] = "WebSocket"
+            detail = {"fin": fin, "opcode": opcode, "masked": masked, "payload_length": length,
+                      "frame_index": frame_count}
+            existing = row["layers"].get("WebSocket")
+            if existing and "frames" in existing:
+                existing["frames"].append(detail)
+            elif existing:
+                row["layers"]["WebSocket"] = {**existing, "frames": [existing, detail]}
+            else:
+                row["layers"]["WebSocket"] = detail
             cursor = pos + length
-        checks.add("passed", group[0][0]["index"], "websocket.frames", ">= 1", frame_count, "WebSocket 帧解析完成")
+        if fragmented is not None:
+            checks.add("skipped", fragmented, "websocket.fragmentation", "完整消息", "未观察到结束分片",
+                       "抓包内消息分片不完整，未完成整条消息校验")
+        elif checks.counts["failed"] == failed_before:
+            checks.add("passed", first_packet, "websocket.frames", ">= 1", frame_count, "WebSocket 帧边界解析完成")
 
-    parse_frames(segments[0], request, req_end, True)
-    parse_frames(segments[1], response, rsp_end, False)
+    parse_frames(request, req_end, req_row, True)
+    parse_frames(response, rsp_end, rsp_row, False)
     return True
 
 
@@ -951,7 +1140,14 @@ def _http(checks: _Checks, number: int, data: bytes, response: bool, head: bool)
                          "依据完整重组后的实际字节数填写 Content-Length")
     if not lengths and not transfer and body:
         checks.add("skipped", number, "http.content_length", "可选", "缺失", "按会话载荷统计正文长度")
-    if any("utf-8" in value.lower() for value in values.get("content-type", [])) and not transfer:
+    utf8 = any("utf-8" in value.lower() for value in values.get("content-type", []))
+    encoded = any(token.strip().lower() not in {"", "identity"}
+                  for value in values.get("content-encoding", []) for token in value.split(","))
+    if utf8 and encoded and body:
+        # Content-Length counts the encoded bytes. Do not inflate untrusted uploads.
+        checks.add("skipped", number, "http.utf8", "解码后的 UTF-8 正文", "Content-Encoding",
+                   "正文经过内容编码，未解码检查字符集")
+    elif utf8 and not transfer:
         try:
             body.decode("utf-8")
         except UnicodeDecodeError as error:
@@ -1097,8 +1293,12 @@ def _external(path: Path, requested: bool, checks: _Checks, rows: list[dict]) ->
 
 def _verify_expected(path_frames: list[bytes], rows: list[dict], spec: SessionSpec, checks: _Checks) -> None:
     """Compare generated records with the user's snapshot in addition to wire checks."""
+    if checks.linktype != 1:
+        checks.check(None, "scenario.linktype", 1, checks.linktype, "生成场景使用 Ethernet，回环抓包请单独验证")
+        return
     reference = build_packets(spec)
     overrides = {item.index: item for item in spec.overrides}
+    previous_ts = [0, 0]
     checks.check(None, "scenario.packet_count", len(reference), len(rows), "检查文件完整性、分段和协议模板")
     for row, raw, packet in zip(rows, path_frames, reference):
         number = row["index"]
@@ -1148,6 +1348,14 @@ def _verify_expected(path_frames: list[bytes], rows: list[dict], spec: SessionSp
                 tcp = row["layers"].get("TCP", {})
                 checks.check(number, "scenario.tcp.window", transport.window, tcp.get("window"), "核对 TCP 窗口")
                 checks.check(number, "scenario.tcp.flags", str(transport.flags), row["flags"], "核对 TCP 标志位")
+                if spec.tcp_timestamp and spec.tcp_clock == "capture":
+                    reverse = row["direction"] == "s2c"
+                    elapsed_ns = round(row["relative_time"] * 1_000_000_000)
+                    tsval = (1 + round(elapsed_ns / 1_000_000)) & MASK32
+                    tsecr = previous_ts[not reverse] if "A" in row["flags"] else 0
+                    checks.check(number, "scenario.tcp.tsval", tsval, tcp.get("tsval"), "核对实际包时间与毫秒时钟")
+                    checks.check(number, "scenario.tcp.tsecr", tsecr, tcp.get("tsecr"), "核对对端时间戳回显")
+                    previous_ts[reverse] = tcp.get("tsval")
         if spec.seed is not None:
             data = bytes(packet)
             if data != raw:
@@ -1162,6 +1370,51 @@ def _verify_expected(path_frames: list[bytes], rows: list[dict], spec: SessionSp
                          round(row["time"] * 1_000_000), "核对起始时间和包间隔")
 
 
+def _capture_summary(rows: list[dict], checks: _Checks, spec: SessionSpec | None) -> dict:
+    """Describe the bytes that were actually read. Observations do not affect pass/fail."""
+    link = {0: "NULL", 1: "Ethernet", 108: "LOOP"}.get(checks.linktype) if rows else None
+    ipv4 = [p["layers"]["IPv4"] for p in rows if "IPv4" in p["layers"]]
+    identifiers = {ip["id"] for ip in ipv4 if "id" in ip}
+    offers = {p["layers"]["TCP"]["mss"] for p in rows if "S" in p["flags"]
+              and p["layers"].get("TCP", {}).get("mss") is not None}
+    short = sum(p["length"] < 60 for p in rows) if link == "Ethernet" else 0
+    over_mtu = sum((ip.get("total_length") or 0) > 1500 for ip in ipv4)
+    over_mtu += sum((p["layers"].get("IPv6", {}).get("payload_length") or 0) > 1460 for p in rows)
+    duration, intervals = None, None
+    notes = []
+    if spec is None:
+        notes.append("上传文件的来源未知。包间隔、IP 标识和校验结果不能单独证明采集来源。")
+    else:
+        notes.append("离线合成样本。时序由配置计算，不代表实际网络或服务器性能。")
+        if spec.tcp_timestamp and spec.tcp_clock == "legacy_index" and spec.capture_profile == "fixed":
+            notes.append("旧任务按原版包序号还原 TCP 时钟，专家修改的抓包时间可能与 TCP 时钟不同。")
+    if rows and "pcapng.timestamp" not in checks.unchecked:
+        ticks = [checks.timestamps_ns.get(p["index"], round(p["relative_time"] * 1e9)) for p in rows]
+        gaps = [end - start for start, end in zip(ticks, ticks[1:])]
+        if all(gap >= 0 for gap in gaps):
+            duration = (ticks[-1] - ticks[0]) / 1e6
+            if gaps:
+                intervals = {"min": min(gaps) / 1000, "median": median(gaps) / 1000, "max": max(gaps) / 1000}
+                if len(gaps) >= 3 and min(gaps) == max(gaps):
+                    notes.append("相邻包间隔全部相同，周期通信或时间戳精度也会产生这种情况。")
+        else:
+            notes.append("时间戳发生倒退，未计算时长和间隔。")
+    if link in {"NULL", "LOOP"}:
+        notes.append("回环链路没有以太网地址。时延和 MSS 不宜直接与物理网卡比较。")
+    if len(ipv4) >= 4 and len(identifiers) == 1 and not any("Fragment" in p["layers"] for p in rows):
+        notes.append("所有 IPv4 包使用相同标识。需结合 DF 标志、分片和采集位置解读。")
+    if short:
+        notes.append("记录中有不足 60 字节的以太网帧，主机抓包可能未记录链路层填充。")
+    if over_mtu:
+        notes.append("部分 IP 包超过常见的 1500 字节 MTU，请核对链路 MTU、分片和网卡分段卸载。")
+    return {
+        "source": "synthetic" if spec else "unknown", "profile": spec.capture_profile if spec else None,
+        "link_type": link, "duration_ms": duration, "interval_us": intervals,
+        "ipv4_packets": len(ipv4), "ipv4_id_unique": len(identifiers), "tcp_mss": sorted(offers),
+        "short_ethernet_frames": short, "over_mtu_packets": over_mtu, "notes": notes,
+    }
+
+
 def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_tshark: bool = False) -> ValidationReport:
     """Validate on-disk bytes, returning a JSON-serializable report even for broken files."""
     path = Path(path)
@@ -1173,21 +1426,32 @@ def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_
     fragments = Fragments()
     streams: dict[tuple, _Connection] = {}
     try:
-        for number, stamp, raw, interface in _records(path, checks):
+        for number, stamp, raw, metadata in _records(path, checks):
             try:
-                frame = Ether(raw)
-                row = _summary(number, stamp, rows[0]["time"] if rows else stamp, raw, frame)
-                if interface is not None:
-                    row["layers"]["PCAPNG"] = interface
+                loopback = metadata if checks.linktype in (0, 108) else None
+                frame = _decode_frame(raw, loopback)
+                row = _summary(number, stamp, rows[0]["time"] if rows else stamp, raw, frame, loopback)
+                if checks.format == "pcapng":
+                    row["layers"]["PCAPNG"] = metadata
+                if number in checks.timestamps_ns:
+                    ticks = checks.timestamps_ns[number]
+                    # JSON numbers cannot precisely represent Unix nanoseconds in the browser.
+                    row["timestamp_ns"] = str(ticks)
+                    if 1 in checks.timestamps_ns:
+                        row["relative_time"] = (ticks - checks.timestamps_ns[1]) / 1e9
                 payload = _verify_frame(raw, row, checks, fragments)
                 key = _flow_key(row)
                 endpoint = row["src"], row["sport"]
-                if row["flags"] == "S" and key in streams:
+                retry = (expected is None and payload == b"" and "S" in row["flags"]
+                         and key in streams and streams[key].repeated_syn(row))
+                if not retry and _opening_syn(row["flags"], expected is not None) and key in streams:
                     streams.pop(key).finish(checks, expected)
                     origins.pop(key, None)
                 if origins.setdefault(key, endpoint) != endpoint:
                     row["direction"] = "s2c"
-                if payload is not None and "TCP" in row["layers"]:
+                if retry:
+                    checks.add("warning", number, "tcp.retransmission", "单次握手", row["flags"], "检测到握手重传")
+                elif payload is not None and "TCP" in row["layers"]:
                     streams.setdefault(key, _Connection()).consume(row, payload, checks, generated=expected is not None)
                 elif payload is not None and "UDP" in row["layers"]:
                     _verify_udp(row, payload, expected, checks, dns_ids)
@@ -1205,7 +1469,7 @@ def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_
     fragments.finish(checks)
     for stream in streams.values():
         stream.finish(checks, expected)
-    checks.check(None, "pcap.packet_count", "> 0", len(rows), "选择包含 Ethernet 帧的文件", valid=bool(rows))
+    checks.check(None, "pcap.packet_count", "> 0", len(rows), "选择包含以太网或回环帧的文件", valid=bool(rows))
     if expected and rows:
         _verify_expected(raw_frames, rows, expected, checks)
     external = _external(path, use_tshark, checks, rows)
@@ -1220,8 +1484,12 @@ def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_
         scope_warnings.append("部分 IP 分片或扩展首部未进行上层重组")
     if "pcapng.timestamp" in checks.unchecked:
         scope_warnings.append("PCAPNG 简单包块缺少时间戳，显示时间沿用前一帧或零")
-    if any(field.startswith("http.") for field in checks.unchecked):
+    if "http.utf8" in checks.unchecked:
+        scope_warnings.append("部分 HTTP 正文经过内容编码，未解码检查字符集")
+    if any(field.startswith("http.") and field != "http.utf8" for field in checks.unchecked):
         scope_warnings.append("部分 HTTP 消息的长度或传输编码需人工核对")
+    if any(field.startswith("websocket.") for field in checks.unchecked):
+        scope_warnings.append("部分 WebSocket 语义未检查，请核对协议版本、协商的扩展及分片是否完整。")
     if external["unchecked_fields"] or (use_tshark and external["exit_code"] is None):
         scope_warnings.append("TShark 未完成全部字段对照，详见运行信息")
     if any(row.get("protocol") == "HTTP" for row in rows):
@@ -1231,6 +1499,7 @@ def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_
         "format": checks.format, "wire_status": "failed" if checks.wire_failures else "passed",
         "semantic_status": "failed" if not passed else ("partial" if partial else "passed"),
         "status": status, "passed": passed, "counts": checks.counts, "packet_count": len(rows),
+        "capture_summary": _capture_summary(rows, checks, expected),
         "packets": rows, "checks": checks.rows, "tshark": external, "scope_warnings": scope_warnings,
         "external_mismatches": external.get("external_mismatches", []),
     }
@@ -1244,12 +1513,26 @@ def report_markdown(report: dict) -> str:
         return re.sub(r"([\\|\[\]_*\x60])", r"\\\1", text)
 
     counts = report["counts"]
+    observations = []
+    if summary := report.get("capture_summary"):
+        profile = {"lan": "局域网模拟", "fixed": "固定间隔"}.get(summary["profile"], "来源未知")
+        source = "合成样本 · " if summary["source"] == "synthetic" else ""
+        observations = ["", "## 抓包特征", "",
+                        f"{source}{profile}，链路 {escape(summary['link_type'])}，时长 {escape(summary['duration_ms'])} ms。"]
+        if gaps := summary["interval_us"]:
+            observations.append(f"包间隔最小 {gaps['min']} µs，中位 {gaps['median']} µs，最大 {gaps['max']} µs。")
+        if summary["ipv4_packets"]:
+            observations.append(f"{summary['ipv4_packets']} 个 IPv4 包有 {summary['ipv4_id_unique']} 个不同标识。")
+        if summary["tcp_mss"]:
+            observations.append("握手中的 MSS 为 " + "、".join(map(str, summary["tcp_mss"])) + " 字节。")
+        observations.extend(["", *["- " + escape(note) for note in summary["notes"]], "", "## 逐项校验"])
     lines = [
         "# PCAP 验证报告", "",
         f"共 {report['packet_count']} 个包，验证状态为 {report['status']}。",
         f"通过 {counts['passed']} 项，警告 {counts['warning']} 项，失败 {counts['failed']} 项，未检查 {counts['skipped']} 项。",
         "", f"格式 {report.get('format', 'pcap')}，报文结构 {report.get('wire_status', '—')}，协议语义 {report.get('semantic_status', '—')}。",
         *["- " + escape(warning) for warning in report.get("scope_warnings", [])],
+        *observations,
         "", "同类通过项展示首个记录，统计按实际检查次数计算。", "",
         "| 包号 | 字段 | 状态 | 预期 | 实际 | 说明 | 建议 |", "|---|---|---|---|---|---|---|",
     ]

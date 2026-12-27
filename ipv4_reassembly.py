@@ -21,7 +21,7 @@ class Fragments:
         self.groups = {}
 
     def add(self, raw: bytes, row: dict, checks) -> bytes | None:
-        offset = 18 if "VLAN" in row["layers"] else 14
+        offset = 4 if "Loopback" in row["layers"] else (18 if "VLAN" in row["layers"] else 14)
         ip = raw[offset:]
         header = (ip[0] & 15) * 4
         total, ident, bits = struct.unpack_from("!HHH", ip, 2)

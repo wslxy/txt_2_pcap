@@ -15,7 +15,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from packet_engine import MAX_PAYLOAD, SessionSpec, build_packets, parse_host
-from ..schemas import Name, RequestModel, input_issue
+from ..schemas import Name, RequestModel, input_issue, merge_session
 from ..store import APIError, Store, encode
 
 MAX_ROWS = 500
@@ -131,7 +131,7 @@ def _resolve(job: BatchJob, record: dict, index: int, defaults: dict, templates:
         if not isinstance(template_id, str) or template_id not in templates:
             raise ValueError("当前项目中找不到此模板")
         values.update(templates[template_id]["scenario"])
-    values.update(defaults)
+    merge_session(values, defaults)
     raw = record.get("request_headers")
     # An original four-column CSV carries its own Host, port and wire headers.
     if isinstance(raw, str) and re.match(r"^\S+ \S+ HTTP/1\.[01]", raw.strip()):
@@ -140,7 +140,7 @@ def _resolve(job: BatchJob, record: dict, index: int, defaults: dict, templates:
             record["server_ip"] = host
         record.setdefault("server_port", port)
         record.setdefault("auto_content_length", False)
-    values.update(record)
+    merge_session(values, record)
     if record.get("seed") is None:
         values["seed"] = (job.seed + index) % (MAX_SEED + 1)
     if record.get("start_time") is None:

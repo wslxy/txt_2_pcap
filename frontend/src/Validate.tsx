@@ -57,8 +57,9 @@ export default function Validate({ projectId }: { projectId: string }) {
           <span className="muted">
             {file
               ? file.size.toLocaleString() + ' 字节 · 点击重新选择'
-              : 'PCAP 或 PCAPNG · Ethernet · 最大 16 MiB，最多 5,000 个包'}
+              : 'PCAP 支持 Ethernet 和回环链路（NULL / LOOP），PCAPNG 仅支持 Ethernet'}
           </span>
+          <span className="muted">最大 16 MiB，最多 5,000 个包。验证结果和抓包特征无法证明文件来源。</span>
         </button>
         <input
           hidden

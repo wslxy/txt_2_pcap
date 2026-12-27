@@ -115,6 +115,7 @@ function Cleanup({ projectId, close }: { projectId: string; close: () => void })
           for (const key of ['batch', 'task', 'packet']) cache.removeQueries({ queryKey: [key, id] })
         }
         cache.invalidateQueries({ queryKey: ['tasks', projectId] })
+        cache.invalidateQueries({ queryKey: ['ready'] })
       }
     },
   })
@@ -327,9 +328,9 @@ export function Dashboard({
             </div>
           </div>
         ))}
-        {tasks.data?.some((t) => t.status !== 'failed' && t.status !== 'success') && (
+        {tasks.data?.some((t) => ['running', 'queued', 'paused', 'cancelling'].includes(t.status)) && (
           <footer className="task-breakdown row">
-            {(['running', 'queued', 'paused', 'partial', 'cancelling', 'cancelled'] as const).map(
+            {(['running', 'queued', 'paused', 'cancelling'] as const).map(
               (status) => {
                 const count = tasks.data.filter((t) => t.status === status).length
                 return count ? (

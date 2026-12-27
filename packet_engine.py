@@ -108,10 +108,16 @@ class SessionSpec(BaseModel):
     vlan_priority: int = Field(default=0, ge=0, le=7)
     seed: int | None = None
     start_time: Timestamp | None = None
+    # Old snapshots and direct Python callers retain fixed packet spacing.
+    capture_profile: Literal["fixed", "lan"] = "fixed"
+    rtt_ms: float = Field(default=2, ge=0.01, le=60_000)
+    server_delay_ms: float = Field(default=5, ge=0, le=60_000)
     interval: float = Field(default=0.1, ge=0, lt=MAX_TIMESTAMP)
     window: Uint16 = 8192
     mss: Port = 1460
     tcp_timestamp: bool = False
+    tcp_clock: Literal["capture", "legacy_index"] = "capture"
+    separate_fin_acks: bool = False
     tcp_mode: Literal["full", "handshake", "rst"] = "full"
     client_isn: Uint32 | None = None
     server_isn: Uint32 | None = None
@@ -169,6 +175,13 @@ class SessionSpec(BaseModel):
     @property
     def destination_port(self) -> int:
         return self.server_port or DEFAULT_PORTS.get(self.protocol, 0)
+
+    @classmethod
+    def from_snapshot(cls, source: dict) -> SessionSpec:
+        """Preserve pre-1.3 timestamp bytes when verifying or retrying a frozen task."""
+        if isinstance(source, dict) and "capture_profile" not in source and source.get("tcp_timestamp"):
+            source = {"tcp_clock": "legacy_index", **source}
+        return cls.model_validate(source)
 
 
 def calculate_tcp_length(payload: str | bytes) -> int:
@@ -339,17 +352,22 @@ def _tcp(spec: SessionSpec, rng: random.Random) -> list[Packet]:
         rng.getrandbits(32) if spec.server_isn is None else spec.server_isn,
     ]
     ports = [spec.client_port or rng.randint(1024, 65535), spec.destination_port]
-    clocks = [0, 0]
+    outstanding = [0, 0]
+    max_mss = 1440 if spec.ipv6 else 1460
     packets = []
     networks = [_network(spec, False), _network(spec, True)]
 
     def segment(reverse: bool, flags: str, data: bytes = b"") -> None:
+        if len(packets) >= MAX_PACKETS:
+            raise ValueError(f"包数量超过 {MAX_PACKETS}，请增大 MSS 或缩小载荷")
+        if "A" in flags:
+            outstanding[not reverse] = 0
+        outstanding[reverse] += len(data)
         options = []
         if "S" in flags:
-            options.append(("MSS", spec.mss))
-        if spec.tcp_timestamp:
-            clocks[reverse] = (1 + round(len(packets) * spec.interval * 1000)) & MASK32
-            options.append(("Timestamp", (clocks[reverse], clocks[not reverse])))
+            options.append(("MSS", min(spec.mss, max_mss) if spec.capture_profile == "lan" else spec.mss))
+            if spec.capture_profile == "lan":
+                options.append(("SAckOK", b""))
         transport = TCP(
             sport=ports[reverse], dport=ports[not reverse], flags=flags,
             seq=seq[reverse], ack=seq[not reverse] if "A" in flags else 0,
@@ -381,7 +399,7 @@ def _tcp(spec: SessionSpec, rng: random.Random) -> list[Packet]:
             if b'HTTP/1.0' in headers or re.search(rb'(?im)^connection:\s*close', headers):
                 raise ValueError("后续交换需要保持 HTTP/1.1 连接")
     # Keep the IP packet within a standard Ethernet MTU (1500 bytes).
-    mtu_payload = (1440 if spec.ipv6 else 1460) - (12 if spec.tcp_timestamp else 0)
+    mtu_payload = max_mss - (12 if spec.tcp_timestamp else 0)
     if any(request or response for request, response in exchanges) and not spec.window:
         raise ValueError("传输数据时 TCP Window 必须大于 0")
     chunk_size = min(spec.mss, mtu_payload, spec.window or 1)
@@ -398,7 +416,11 @@ def _tcp(spec: SessionSpec, rng: random.Random) -> list[Packet]:
     def send_message(reverse: bool, message: bytes) -> None:
         for index, offset in enumerate(range(0, len(message), chunk_size), 1):
             end = offset + chunk_size
-            segment(reverse, "PA" if end >= len(message) else "A", message[offset:end])
+            data = message[offset:end]
+            # An HTTP message boundary does not release the TCP receive window.
+            if outstanding[reverse] + len(data) > spec.window:
+                segment(not reverse, "A")
+            segment(reverse, "PA" if end >= len(message) else "A", data)
             if end < len(message) and index % ack_every == 0:
                 segment(not reverse, "A")
         if not reverse and message:
@@ -414,8 +436,12 @@ def _tcp(spec: SessionSpec, rng: random.Random) -> list[Packet]:
         for request, response in exchanges:
             send_message(False, request)
             send_message(True, response)
-    # The client acknowledges the last segment while initiating closure.
+    # Both piggybacked and independent ACKs are valid TCP teardown sequences.
+    if spec.separate_fin_acks and outstanding[True]:
+        segment(False, "A")
     segment(False, "FA")
+    if spec.separate_fin_acks:
+        segment(True, "A")
     segment(True, "FA")
     segment(False, "A")
     return packets
@@ -542,6 +568,44 @@ def _timestamp_us(value: float) -> int:
     return microseconds
 
 
+def _lan_schedule(spec: SessionSpec, packets: list[Packet], senders: list[bool], start: float) -> None:
+    """Model a client-side capture, with RTT for replies and separate application work."""
+    # This RNG must not consume any of the port, ISN, DNS or ICMP draws.
+    timing = random.Random(spec.seed if spec.seed is not None else 0)
+    rtt = round(spec.rtt_ms * 1000)
+    processing = round(spec.server_delay_ms * 1000)
+    now = _timestamp_us(start)
+    first_id = timing.randrange(65536)
+    ids = [first_id, first_id ^ 0x8000]
+    previous_server = False
+    new_response = True
+    for index, (frame, server) in enumerate(zip(packets, senders)):
+        ip = frame.getlayer(IP) or frame.getlayer(IPv6)
+        if isinstance(ip, IP):
+            ip.id = ids[server]
+            ids[server] = (ids[server] + 1) & 0xffff
+        tcp = ip.payload if ip is not None and isinstance(ip.payload, TCP) else None
+        if index:
+            if tcp is None:
+                delay = rtt + (processing if spec.protocol in {"dns", "udp"} else 0)
+            else:
+                # At the client, an incoming SYN-ACK or ACK has already traversed
+                # the return path. Local replies and same-direction bursts cost less.
+                if server and not previous_server:
+                    delay = rtt
+                elif server == previous_server and tcp.payload and not tcp.flags.P:
+                    delay = timing.randint(12, 40)
+                else:
+                    delay = timing.randint(40, 180)
+                if server and tcp.payload:
+                    if new_response:
+                        delay += processing
+                    new_response = bool(tcp.flags.P)
+            now += delay
+        frame.time = now / 1_000_000
+        previous_server = server
+
+
 def build_packets(spec: SessionSpec, rng: random.Random | None = None) -> list[Packet]:
     """Construct in memory. Never resolve host names or transmit a frame."""
     rng = rng or random.Random(spec.seed)
@@ -554,18 +618,39 @@ def build_packets(spec: SessionSpec, rng: random.Random | None = None) -> list[P
         packets = _udp(spec, rng)
     else:
         packets = _tcp(spec, rng)
-    for index, packet in enumerate(packets):
-        packet.time = start + index * spec.interval
+    # Keep the original direction even if expert edits change addresses or ports.
+    is_tcp = spec.protocol in {"tcp", "http", "mqtt", "modbus"}
+    if is_tcp:
+        server = (spec.server_ip, spec.destination_port)
+        layer = IPv6 if spec.ipv6 else IP
+        senders = [(frame[layer].src, frame[TCP].sport) == server for frame in packets]
+    else:
+        senders = [i > 0 for i in range(len(packets))]
+    if spec.capture_profile == "lan":
+        _lan_schedule(spec, packets, senders, start)
+    else:
+        for index, packet in enumerate(packets):
+            packet.time = start + index * spec.interval
     for edit in spec.overrides:
         if edit.index > len(packets):
             raise ValueError(f"仅生成 {len(packets)} 个包，无法修改第 {edit.index} 个包")
         _apply_edit(packets[edit.index - 1], edit)
     previous = -1
-    for packet in packets:
+    origin = _timestamp_us(packets[0].time)
+    clocks = [0, 0]
+    for index, packet in enumerate(packets):
         stamp = _timestamp_us(packet.time)
         if stamp < previous:
             raise ValueError("包时间必须按非递减顺序排列")
         previous = stamp
+        if spec.tcp_timestamp and is_tcp:
+            tcp = packet[TCP]
+            reverse = senders[index]
+            legacy = spec.tcp_clock == "legacy_index" and spec.capture_profile == "fixed"
+            elapsed_ms = index * spec.interval * 1000 if legacy else (stamp - origin) / 1000
+            clocks[reverse] = (1 + round(elapsed_ms)) & MASK32
+            echo = clocks[not reverse] if tcp.flags.A or legacy else 0
+            tcp.options = [*tcp.options, ("Timestamp", (clocks[reverse], echo))]
     return packets
 
 

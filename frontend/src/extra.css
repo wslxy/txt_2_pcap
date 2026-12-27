@@ -143,6 +143,12 @@
 .download-error {
   color: var(--danger, #b42318);
   font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.disk-warning {
+  max-width: 1640px;
+  margin: 0 auto 20px;
+  flex-wrap: wrap;
 }
 .sequence {
   background: #f7f8fa;

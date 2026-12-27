@@ -1,5 +1,5 @@
-import { useMutation, useQuery } from '@tanstack/react-query'
-import { Link, Navigate, useParams } from 'react-router-dom'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, ChevronDown, SlidersHorizontal } from 'lucide-react'
 import { request } from './api'
 import { dateTime, kindNames, type TaskDetail } from './model'
@@ -12,6 +12,8 @@ interface Props {
 }
 export default function TaskView({ projectId, selectProject }: Props) {
   const { id } = useParams()
+  const navigate = useNavigate()
+  const client = useQueryClient()
   const detail = useQuery({
     queryKey: ['task', id],
     queryFn: ({ signal }) =>
@@ -26,8 +28,8 @@ export default function TaskView({ projectId, selectProject }: Props) {
   const retry = useMutation({
     mutationFn: () => request<TaskDetail>('/jobs/' + encodeURIComponent(id!) + '/retry', { method: 'POST' }),
     onSuccess: (next) => {
-      detail.refetch()
-      window.location.hash = '#/tasks/' + next.id
+      client.invalidateQueries({ queryKey: ['tasks', next.project_id] })
+      navigate('/tasks/' + next.id)
     },
   })
   const task = detail.data
@@ -89,6 +91,7 @@ export default function TaskView({ projectId, selectProject }: Props) {
             {task.random_seed != null && <span>随机种子 {task.random_seed}</span>}
           </div>
           {task.error_message && <Failure error={task.error_message} />}
+          <Failure error={detail.error} retry={detail.refetch} />
           <Failure error={cancel.error} />
           <Failure error={retry.error} />
           <Downloads task={task} />

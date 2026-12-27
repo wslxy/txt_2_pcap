@@ -10,8 +10,11 @@ FIELDS = (
     "_ws.col.Protocol",
     "ip.src",
     "ip.dst",
+    "ip.id",
+    "ip.ttl",
     "ipv6.src",
     "ipv6.dst",
+    "ipv6.hlim",
     "tcp.srcport",
     "tcp.dstport",
     "udp.srcport",
@@ -19,6 +22,10 @@ FIELDS = (
     "tcp.flags",
     "tcp.seq_raw",
     "tcp.ack_raw",
+    "tcp.window_size_value",
+    "tcp.options.mss_val",
+    "tcp.options.timestamp.tsval",
+    "tcp.options.timestamp.tsecr",
     "ip.checksum.status",
     "tcp.checksum.status",
     "udp.checksum.status",
@@ -42,15 +49,23 @@ def _expected(row: dict) -> dict:
     values.update({net + ".src": row["src"], net + ".dst": row["dst"]})
     if net == "ip":
         values["ip.checksum.status"] = 1
+        values.update({"ip.id": layers["IPv4"]["id"], "ip.ttl": layers["IPv4"]["ttl"]})
+    else:
+        values["ipv6.hlim"] = layers["IPv6"]["hop_limit"]
     if "Fragment" in layers:
         return values
     if "TCP" in layers:
+        tcp = layers["TCP"]
+        for key, field in (("mss", "mss_val"), ("tsval", "timestamp.tsval"), ("tsecr", "timestamp.tsecr")):
+            if tcp.get(key) is not None:
+                values["tcp.options." + field] = tcp[key]
         values.update(
             {
                 "tcp.srcport": row["sport"],
                 "tcp.dstport": row["dport"],
                 "tcp.seq_raw": row["seq"],
                 "tcp.ack_raw": row["ack"],
+                "tcp.window_size_value": tcp["window"],
                 "tcp.flags": sum(1 << "FSRPAUECN".index(bit) for bit in row["flags"]),
                 "tcp.checksum.status": 1,
             }
@@ -117,7 +132,7 @@ def compare_fields(rows: list[dict], stdout: str, checks) -> dict:
             if field.startswith("dns.") and not actual:
                 skipped[field] += 1
                 continue
-            if field == "tcp.flags":
+            if field in {"tcp.flags", "ip.id"}:
                 try:
                     actual = str(int(actual, 0))
                 except ValueError:

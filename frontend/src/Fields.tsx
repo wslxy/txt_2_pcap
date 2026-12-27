@@ -1,5 +1,5 @@
 import { useState, type ComponentProps } from 'react'
-import { defaults, ports, type Scenario, type HttpExchange } from './model'
+import { captureProfiles, defaults, ports, type Scenario, type HttpExchange } from './model'
 import { Tabs } from './ui'
 
 type FieldProps = Omit<ComponentProps<'input'>, 'onChange' | 'value' | 'type'> & { label: string }
@@ -58,6 +58,15 @@ interface FieldSet {
 export function NetworkFields({ spec: s, update, project = false }: FieldSet & { project?: boolean }) {
   const ipv6 = s.client_ip.includes(':')
   const portsVisible = project || ports[s.protocol]
+  function changeTiming(capture_profile: Scenario['capture_profile']) {
+    // A cleared or invalid value must not block validation once its input is hidden.
+    const change: Partial<Scenario> = { capture_profile }
+    if (s.interval == null || s.interval < 0 || s.interval >= 2 ** 32) change.interval = defaults.interval
+    if (s.rtt_ms == null || s.rtt_ms < 0.01 || s.rtt_ms > 60000) change.rtt_ms = defaults.rtt_ms
+    if (s.server_delay_ms == null || s.server_delay_ms < 0 || s.server_delay_ms > 60000)
+      change.server_delay_ms = defaults.server_delay_ms
+    update(change)
+  }
   return (
     <div className="form-grid">
       <TextField
@@ -122,14 +131,6 @@ export function NetworkFields({ spec: s, update, project = false }: FieldSet & {
           required
         />
       )}
-      <NumberField
-        label="包间隔（秒）"
-        min={0}
-        step="any"
-        value={s.interval}
-        change={(interval) => update({ interval: interval! })}
-        required
-      />
       {s.vlan !== null && (
         <NumberField
           label="VLAN 优先级"
@@ -161,6 +162,55 @@ export function NetworkFields({ spec: s, update, project = false }: FieldSet & {
           </button>
         )}
       </div>
+      <div className="row full">
+        <span>抓包时序</span>
+        <div className="segments" role="group" aria-label="抓包时序">
+          {(['lan', 'fixed'] as const).map((profile) => (
+            <button
+              type="button"
+              key={profile}
+              aria-pressed={s.capture_profile === profile}
+              onClick={() => changeTiming(profile)}
+            >
+              {captureProfiles[profile]}
+            </button>
+          ))}
+        </div>
+      </div>
+      {s.capture_profile === 'lan' ? (
+        <>
+          <NumberField
+            label="往返时间 RTT（毫秒）"
+            min={0.01}
+            max={60000}
+            step="any"
+            value={s.rtt_ms}
+            change={(rtt_ms) => update({ capture_profile: 'lan', rtt_ms: rtt_ms! })}
+            required
+          />
+          <NumberField
+            label="服务端处理（毫秒）"
+            min={0}
+            max={60000}
+            step="any"
+            value={s.server_delay_ms}
+            change={(server_delay_ms) =>
+              update({ capture_profile: 'lan', server_delay_ms: server_delay_ms! })
+            }
+            required
+          />
+          <small className="full muted">模拟客户端看到的包间隔。服务端处理时间仅用于应用层应答。</small>
+        </>
+      ) : (
+        <NumberField
+          label="包间隔（秒）"
+          min={0}
+          step="any"
+          value={s.interval}
+          change={(interval) => update({ capture_profile: 'fixed', interval: interval! })}
+          required
+        />
+      )}
     </div>
   )
 }
@@ -173,7 +223,9 @@ function TcpFields({ spec: s, update }: FieldSet) {
           连接方式
           <select
             value={s.tcp_mode}
-            onChange={(e) => update({ tcp_mode: e.target.value as Scenario['tcp_mode'] })}
+            onChange={(e) =>
+              update({ tcp_mode: e.target.value as Scenario['tcp_mode'], separate_fin_acks: false })
+            }
           >
             <option value="full">完整会话</option>
             <option value="handshake">仅三次握手</option>
@@ -220,6 +272,16 @@ function TcpFields({ spec: s, update }: FieldSet) {
           change={(tcp_timestamp) => update({ tcp_timestamp })}
         />
       </div>
+      {s.tcp_mode === 'full' && (
+        <div className="full">
+          <CheckBox
+            label="独立确认响应和 FIN（四次挥手）"
+            value={s.separate_fin_acks}
+            change={(separate_fin_acks) => update({ separate_fin_acks })}
+          />
+          <small className="muted">单独发送 ACK 确认末次响应和首个 FIN，便于观察连接关闭过程。</small>
+        </div>
+      )}
     </div>
   )
 }
@@ -454,6 +516,11 @@ function Exchanges({ spec, update }: FieldSet) {
       </button>
       {current && (
         <>
+          <CheckBox
+            label="HTTP 流水线（先发送所有请求，再依次响应）"
+            value={spec.http_pipelining}
+            change={(http_pipelining) => update({ http_pipelining })}
+          />
           <label className="field">
             编辑轮次
             <select value={selected} onChange={(e) => setSelected(Number(e.target.value))}>
@@ -503,7 +570,10 @@ function Exchanges({ spec, update }: FieldSet) {
             type="button"
             className="btn danger"
             onClick={() => {
-              update({ exchanges: rounds.filter((_, i) => i !== selected) })
+              update({
+                exchanges: rounds.filter((_, i) => i !== selected),
+                http_pipelining: rounds.length > 1 && spec.http_pipelining,
+              })
               setSelected(Math.max(0, selected - 1))
             }}
           >

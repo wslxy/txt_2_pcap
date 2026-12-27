@@ -11,6 +11,13 @@ from packet_engine import SessionSpec
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
 
+def merge_session(values: dict, overrides: dict) -> None:
+    """An explicit legacy interval (including zero) overrides the inherited timing mode."""
+    if "interval" in overrides and "capture_profile" not in overrides:
+        values["capture_profile"] = "fixed"
+    values.update(overrides)
+
+
 def input_issue(issue: dict) -> dict:
     """Describe common Pydantic constraints without echoing user-supplied payloads."""
     context = issue.get("ctx", {})

@@ -15,9 +15,11 @@ from .store import APIError, new_id
 
 
 def _parameters(protocol: str) -> list[str]:
-    fields = ["client_ip", "server_ip", "client_mac", "server_mac", "vlan"]
+    fields = ["client_ip", "server_ip", "client_mac", "server_mac", "vlan", "capture_profile", "rtt_ms"]
     if protocol not in {"icmp", "arp"}:
-        fields.extend(["client_port", "server_port"])
+        fields.extend(["client_port", "server_port", "server_delay_ms"])
+    if protocol in {"tcp", "http", "modbus", "mqtt"}:
+        fields.append("separate_fin_acks")
     fields.extend({
         "http": ["method", "url", "host", "request_headers", "request_body", "response_status", "response_body", "exchanges"],
         "tcp": ["tcp_mode", "window", "mss"],
@@ -74,10 +76,10 @@ def _catalog() -> list[dict]:
 
     def add(identifier: str, name: str, description: str, lesson: str,
             protocol: str = "http", category: str = "HTTP", difficulty: str = "入门", **fields) -> None:
-        scenario = SessionSpec(protocol=protocol, **fields)
+        scenario = SessionSpec(protocol=protocol, capture_profile="lan", **fields)
         data = Template(name=name, category=category, description=description, difficulty=difficulty,
                         lesson=lesson, scenario=scenario)
-        templates.append(make_template(data, template_id=identifier))
+        templates.append(make_template(data, template_id=identifier, version="1.1"))
 
     add("http-get", "HTTP GET 成功访问", "获取首页并返回 200 OK。",
         "请求行指定路径，Host 指定站点。比较响应体字节数和 Content-Length。",

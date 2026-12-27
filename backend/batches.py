@@ -340,7 +340,11 @@ def restore_job(task: dict) -> tuple[BatchJob, list[BatchItem]]:
         if len(encode(snapshot).encode()) > MAX_SNAPSHOT + 8192 or not 1 <= len(snapshot["rows"]) <= MAX_ROWS:
             raise ValueError
         job = BatchJob.model_validate({**snapshot["request"], "project_id": task["project_id"]})
-        rows = [BatchItem.model_validate(value) for value in snapshot["rows"]]
+        rows = []
+        for value in snapshot["rows"]:
+            if isinstance(value, dict) and value.get("scenario") is not None:
+                value = {**value, "scenario": SessionSpec.from_snapshot(value["scenario"])}
+            rows.append(BatchItem.model_validate(value))
         count = 0
         previous = 0
         for item in rows:
@@ -400,7 +404,7 @@ def _read_capture(store: Store, task: dict, index: int) -> tuple[bytes, SessionS
     if item["index"] != index or item["status"] != "success":
         raise APIError(404, "BATCH_ITEM_FAILED", "此记录没有可下载的 PCAP")
     try:
-        spec = SessionSpec.model_validate(task["input_snapshot"]["rows"][index - 1]["scenario"])
+        spec = SessionSpec.from_snapshot(task["input_snapshot"]["rows"][index - 1]["scenario"])
         with ZipFile(store.download_path(task, "zip")) as archive:
             manifest = json.loads(archive.read("manifest.json"))
             if manifest["items"][index - 1] != item:

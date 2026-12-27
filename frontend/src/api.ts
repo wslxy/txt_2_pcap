@@ -93,6 +93,7 @@ export function useTemplates(projectId: string) {
 export function useTasks(projectId: string) {
   return useQuery({
     queryKey: ['tasks', projectId],
+    refetchOnMount: 'always',
     queryFn: () => request<Task[]>('/tasks?project_id=' + encodeURIComponent(projectId)),
     refetchInterval: (query) =>
       query.state.data?.some((t) => ['queued', 'running', 'cancelling'].includes(t.status)) ? 2000 : 15000,

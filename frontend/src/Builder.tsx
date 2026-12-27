@@ -4,8 +4,8 @@ import { useCaptureJob } from './useCaptureJob'
 import { ArrowRight, ChevronDown, Eye, Layers, Play, Settings } from 'lucide-react'
 import { request } from './api'
 import {
-  defaults,
   protocols,
+  scenarioWithDefaults,
   type Packet,
   type PacketSpec,
   type Preview,
@@ -27,7 +27,7 @@ interface Draft {
   name?: string
 }
 function initialValues(draft: Draft, project?: Project) {
-  const spec = { ...defaults, ...draft.template?.scenario, ...project?.defaults, ...draft.scenario }
+  const spec = scenarioWithDefaults(draft.template?.scenario, project?.defaults, draft.scenario)
   // Preview and export must resolve implicit times and random values identically.
   if (spec.seed == null) spec.seed = crypto.getRandomValues(new Uint32Array(1))[0]
   if (spec.start_time == null) spec.start_time = Date.now() / 1000
@@ -114,7 +114,9 @@ export default function Builder({ projectId, project }: { projectId: string; pro
     update({
       protocol: value,
       tcp_mode: 'full',
+      separate_fin_acks: false,
       exchanges: [],
+      http_pipelining: false,
       server_port: project?.defaults.server_port ?? null,
       overrides: [],
     })
@@ -231,17 +233,6 @@ export default function Builder({ projectId, project }: { projectId: string; pro
                   resetResult()
                 }}
               />
-              {spec.protocol === 'http' && spec.exchanges.length > 1 && (
-                <label className="check-row">
-                  <input
-                    type="checkbox"
-                    checked={spec.http_pipelining}
-                    onChange={(event) => update({ http_pipelining: event.target.checked })}
-                  />
-                  HTTP 流水线
-                  <span className="muted">先发送多轮请求，再按顺序返回响应</span>
-                </label>
-              )}
             </div>
           )}
         </div>

@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ChevronDown, Copy, Download, Folder, Pencil, Plus, Trash2 } from 'lucide-react'
 import { request, upload, useProjects } from './api'
-import { dateTime, defaults, type Project, type Scenario } from './model'
+import { dateTime, scenarioWithDefaults, type Project, type Scenario } from './model'
 import { NetworkFields, TextField } from './Fields'
 import { Failure, ImportFile, Loading, Modal, SafeDownload } from './ui'
 
@@ -66,7 +66,7 @@ function ProjectEditor({ current, close, saved }: EditorProps) {
           </summary>
           <div className="stack panel-body">
             <NetworkFields
-              spec={{ ...defaults, ...network }}
+              spec={scenarioWithDefaults(network)}
               update={(next) => setNetwork((v) => ({ ...v, ...next }))}
               project
             />

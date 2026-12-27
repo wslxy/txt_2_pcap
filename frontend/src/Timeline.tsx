@@ -36,6 +36,15 @@ const fieldHelp: Record<string, string> = {
   dst: '目的地址',
   type: '类型',
   id: '标识符',
+  linktype: '链路类型编号',
+  family: '回环地址族',
+  byte_order: '字节顺序',
+  fragment_offset: '分片偏移量（8 字节为单位）',
+  mss: '最大报文段数据长度',
+  tsval: '本端 TCP 时间戳',
+  tsecr: '回显的对端 TCP 时间戳',
+  timestamp_ns: 'Unix 时间（纳秒）',
+  timestamp_us: '转换为经典 PCAP 时的时间（微秒）',
   priority: '优先级',
   protocol: '上层协议号',
   ttl: '生存时间',
@@ -85,11 +94,18 @@ const fieldHelp: Record<string, string> = {
   message_count: '本包涉及的消息数',
 }
 
+function unixTime(packet: Packet) {
+  if (!packet.timestamp_ns) return packet.time.toFixed(6)
+  const sign = packet.timestamp_ns.startsWith('-') ? '-' : ''
+  const digits = packet.timestamp_ns.slice(sign.length).padStart(10, '0')
+  return sign + digits.slice(0, -9) + '.' + digits.slice(-9).replace(/000$/, '')
+}
+
 function LayersView({ packet }: { packet: Packet }) {
   return (
     <div className="layer-stack">
       {Object.entries(packet.layers).map(([layer, fields]) => {
-        const Icon = layer === 'Ethernet' ? Network : layer === 'TCP' || layer === 'UDP' ? Layers : File
+        const Icon = ['Ethernet', 'Loopback'].includes(layer) ? Network : layer === 'TCP' || layer === 'UDP' ? Layers : File
         return (
           <details key={layer} className="disclosure">
             <summary>
@@ -107,7 +123,7 @@ function LayersView({ packet }: { packet: Packet }) {
               {Object.entries(fields).map(([key, value]) => (
                 <div key={key}>
                   <dt>
-                    {fieldHelp[key]} <code>{key}</code>
+                    {layer === 'IPv4' && key === 'flags' ? '分片标志' : fieldHelp[key]} <code>{key}</code>
                   </dt>
                   <dd className="mono">{valueText(value)}</dd>
                 </div>
@@ -117,7 +133,7 @@ function LayersView({ packet }: { packet: Packet }) {
         )
       })}
       <div className="packet-foot muted">
-        #{packet.index}　Unix 时间 {packet.time.toFixed(6)}　载荷 {packet.payload_length} 字节
+          #{packet.index}　Unix 时间 {unixTime(packet)}　载荷 {packet.payload_length} 字节
       </div>
     </div>
   )
@@ -304,7 +320,7 @@ export default function Timeline({ taskId, packets, report, edit, showReport = f
                         #{p.index}
                       </button>
                     </td>
-                    <td>{p.relative_time.toFixed(6)}</td>
+                    <td>{p.relative_time.toFixed(9).replace(/000$/, '')}</td>
                     <td title={p.src + ' → ' + p.dst}>
                       {p.direction === 's2c' ? (
                         <ArrowLeft size={17} aria-label="服务端到客户端" />
@@ -325,7 +341,7 @@ export default function Timeline({ taskId, packets, report, edit, showReport = f
                     </td>
                     {(wide || expanded) && (
                       <>
-                        <td>{p.time.toFixed(6)}</td>
+                        <td>{unixTime(p)}</td>
                         <td>
                           {p.src} {p.sport}
                         </td>

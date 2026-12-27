@@ -166,19 +166,33 @@ export function Downloads({ task }: { task: Task }) {
       {Object.entries(fileLabels).map(
         ([key, label]) =>
           task.downloads[key] && (
-            <a
-              key={key}
+            <SafeDownload
+              key={task.downloads[key]}
               className={'btn small ' + (key === 'pcap' || key === 'zip' ? 'primary' : '')}
-              href={apiUrl(task.downloads[key])}
-              download
+              href={task.downloads[key]}
+              filename={task.artifacts?.[key]?.filename}
             >
               <Download />
               {key === 'pcap' && task.filename?.endsWith('.pcapng') ? 'PCAPNG 原件' : label}
-            </a>
+            </SafeDownload>
           ),
       )}
     </div>
   )
+}
+
+function downloadName(response: Response, fallback: string) {
+  const disposition = response.headers.get('Content-Disposition') || ''
+  const encoded = /filename\*=utf-8''([^;]+)/i.exec(disposition)?.[1]
+  let name = /filename="([^"\r\n]+)"/i.exec(disposition)?.[1] || fallback
+  if (encoded) {
+    try {
+      name = decodeURIComponent(encoded)
+    } catch {
+      // A malformed encoded filename must not discard an otherwise valid file.
+    }
+  }
+  return name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/[. ]+$/, '') || 'download'
 }
 
 export function SafeDownload({
@@ -202,20 +216,27 @@ export function SafeDownload({
     setError(null)
     setBusy(true)
     try {
-      const response = await fetch(apiUrl(href))
+      const response = await fetch(apiUrl(href), { signal: AbortSignal.timeout(120000) })
       if (!response.ok) {
         const data = await response.json().catch(() => null)
         throw new ApiError(data?.message || '下载失败，请稍后重试。', data?.code || 'DOWNLOAD_FAILED')
       }
+      if (response.headers.get('Content-Type')?.startsWith('text/html')) {
+        throw new ApiError('下载地址返回了网页，请检查本地服务。', 'INVALID_DOWNLOAD')
+      }
+      const name = downloadName(response, filename || 'download')
       const blob = await response.blob()
       const objectUrl = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = objectUrl
-      link.download = filename || href.split('/').pop() || 'download'
-      link.click()
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 0)
+      link.download = name
+      try {
+        link.click()
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+      }
     } catch (reason) {
-      setError(reason)
+      setError(reason instanceof ApiError ? reason : new Error('下载中断，请检查本地服务后重试。'))
     } finally {
       setBusy(false)
     }
@@ -225,7 +246,11 @@ export function SafeDownload({
       <a className={className} href={apiUrl(href)} title={title} onClick={download} aria-disabled={busy}>
         {children}
       </a>
-      {error && <span role="alert" className="download-error">{error instanceof Error ? error.message : String(error)}</span>}
+      {error && (
+        <span role="alert" className="download-error">
+          {error instanceof Error ? error.message : String(error)}
+        </span>
+      )}
     </>
   )
 }

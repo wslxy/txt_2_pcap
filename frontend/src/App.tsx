@@ -13,7 +13,7 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react'
-import { useHealth, useProjects, useReadiness } from './api'
+import { ApiError, useHealth, useProjects, useReadiness } from './api'
 import { Loading } from './ui'
 import { Dashboard, TaskList } from './Dashboard'
 import Onboarding, { ONBOARDING_STORAGE_KEY } from './Onboarding'
@@ -54,16 +54,19 @@ export default function App() {
   const projects = useProjects()
   const health = useHealth()
   const readiness = useReadiness()
+  const lowDisk = readiness.error instanceof ApiError && readiness.error.code === 'LOW_DISK_SPACE'
   const online = health.isSuccess && readiness.isSuccess && projects.isSuccess
   const state = health.isError
     ? '服务离线 · 点击重试'
     : projects.isError
       ? '项目接口异常 · 点击重试'
-      : readiness.isError
-      ? '服务未就绪 · 点击重试'
-      : online
-        ? '本地服务已连接'
-        : '正在连接本地服务…'
+      : lowDisk
+        ? '磁盘空间不足 · 重新检查'
+        : readiness.isError
+          ? '服务未就绪 · 点击重试'
+          : online
+            ? '本地服务已连接'
+            : '正在连接本地服务…'
   const navigate = useNavigate()
   const location = useLocation()
   const [selected, setSelected] = useState(() => safeGet('studio.project') || 'default')
@@ -187,11 +190,21 @@ export default function App() {
             projects.refetch()
           }}
         >
-          <span className={online ? 'online' : health.isError || readiness.isError ? 'offline' : ''} />
+          <span className={online ? 'online' : health.isError || readiness.isError || projects.isError ? 'offline' : ''} />
           {state}
         </button>
       </aside>
       <main key={projectId} inert={expanded || onboardingOpen}>
+        {lowDisk && (
+          <div className="scope-note row disk-warning" role="alert">
+            <span>磁盘空间不足，已暂停接收新任务。请先导出需要保留的项目，再清理历史。</span>
+            <Link className="link" to="/projects">导出项目</Link>
+            <Link className="link" to="/tasks">前往任务中心</Link>
+            <button className="btn small" disabled={readiness.isFetching} onClick={() => readiness.refetch()}>
+              重新检查空间
+            </button>
+          </div>
+        )}
         <AppErrorBoundary key={location.pathname}>
           <Suspense fallback={<Loading />}>
             <Routes>

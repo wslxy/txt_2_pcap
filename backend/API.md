@@ -76,7 +76,7 @@ assert len(packets) == task["packet_count"] == 9
 |---|---|---|
 | POST | /preview | 接收与生成相同的 JSON，写入临时 PCAP 后重读，返回实际会话配置 scenario、packets、packet_count、report。预览结束自动清除临时文件 |
 | POST | /generate | 接收 name、project_id、template_id、scenario、tshark。同步返回完整任务。要复现预览，请传回预览响应中的 scenario |
-| POST | /validate | multipart 字段 file 上传 Ethernet PCAP 或 PCAPNG。可选查询参数 project_id、tshark，返回含包时间线和报告的完整任务 |
+| POST | /validate | multipart 字段 file 上传经典 PCAP（Ethernet、NULL 或 LOOP）或 Ethernet PCAPNG。可选查询参数 project_id、tshark，返回含包时间线和报告的完整任务 |
 | POST | /jobs | 与 /generate 请求相同。HTTP 202 返回任务，后台生成、回读并验证 |
 | POST | /jobs/validate | 与 /validate 请求相同。收完文件后 HTTP 202 返回任务，后台验证 |
 | GET | /jobs/{id} | 与 /tasks/{id} 相同。轮询时可带 compact=true，只取摘要时间线，按包读取详细字段 |
@@ -98,8 +98,8 @@ assert len(packets) == task["packet_count"] == 9
 |---|---|
 | 协议 | protocol 取 http、tcp、udp、icmp、dns、arp、mqtt、modbus |
 | 网络 | client_ip、server_ip、client_mac、server_mac、client_port、server_port、ttl、vlan、vlan_priority |
-| 时间与随机数 | seed、start_time 秒、interval 秒 |
-| TCP | tcp_mode 取 full、handshake 或 rst。window、mss、tcp_timestamp、client_isn、server_isn |
+| 时间与随机数 | seed、start_time 秒、capture_profile（fixed 或 lan）、interval 秒、rtt_ms、server_delay_ms |
+| TCP | tcp_mode 取 full、handshake 或 rst。window、mss、tcp_timestamp、separate_fin_acks、client_isn、server_isn |
 | HTTP | method、url、host、request_headers、response_headers、response_status、auto_content_length、request_body、response_body、exchanges、http_pipelining |
 | 其他 | icmp_type、icmp_code、reply、dns_name、dns_answer、mqtt_client_id、modbus_unit、modbus_register、modbus_value |
 | 专家编辑 | overrides 数组，每项指定从 1 开始的 index，可修改 time、src、dst、src_mac、dst_mac、ttl、sport、dport、flags、seq、ack、window、icmp_type、icmp_code、payload_hex |
@@ -119,6 +119,16 @@ assert len(packets) == task["packet_count"] == 9
 验证报告区分 `format`、报文结构 `wire_status` 和协议语义 `semantic_status`。遇到分片缺失或未完成的上层解析时，查看 `partial` 和 `scope_warnings`。启用 TShark 后，`tshark.compared_fields`、`unchecked_fields` 和 `mismatch_count` 记录字段覆盖情况，`external_mismatches` 最多保存前 200 个差异。上传 PCAPNG 时 `downloads.pcap` 为原件。时间戳可转换且经典 PCAP 通过回读时，`downloads.classic` 提供微秒精度的转换文件。接口与注释元数据保留在原件。
 
 响应中的 `status` 表示任务结果，report.status 表示校验结果。生成任务仅在回读有包、report.passed 为真且失败数为零时进入 success。警告单独保留。原始上传即使校验失败也能下载，生成任务校验失败时保留报告和配置。校验项有 status、packet、field、expected、actual、message 和 suggestion。相同规则的成功项只展示首条，统计按实际检查次数。tshark 默认为关闭，可显式传入 true。工具缺失时本地校验照常执行，增强项计入 skipped。
+
+### 抓包时序与来源
+
+直接调用时，未设置时序且未引用模板的场景沿用 fixed 和每包 0.1 秒。内置模板使用 lan。在更高优先级提交 interval 且未指定 capture_profile 时，强制使用 fixed，允许 interval 为 0。lan 使用客户端观察点，rtt_ms 为 0.01 至 60000 毫秒，默认 2。server_delay_ms 为 0 至 60000 毫秒，默认 5，仅用于应用应答。完整 TCP 会话可设置 separate_fin_acks 为 true，额外确认末次响应及首个 FIN。tcp_clock 默认为 capture，legacy_index 仅供旧任务还原。CSV、JSONL 和矩阵也可直接使用上述场景字段。
+
+~~~json
+{"template_id":"http-get","scenario":{"seed":42,"start_time":1700000000,"capture_profile":"lan","rtt_ms":2,"server_delay_ms":5,"separate_fin_acks":true}}
+~~~
+
+每个新报告都含 capture_summary。生成任务 source 为 synthetic，上传为 unknown。profile 为场景选项或 null。link_type 显示 Ethernet、NULL、LOOP 或 null。duration_ms 和 interval_us（min、median、max）按原始记录计算，缺失时间戳或时间倒退时为 null。ipv4_packets、ipv4_id_unique、tcp_mss、short_ethernet_frames、over_mtu_packets 和 notes 属于观察结果，不参与成功判定。时间线 timestamp_ns 为十进制字符串，可在 JavaScript 中保留纳秒精度。经典回环 PCAP 保留四字节链路头，layers.Loopback 给出 linktype、family、header_length 和 byte_order。仅接受地址族 2、24、28 和 30。PCAPNG 转换保留帧字节，时间舍入到微秒。
 
 ## 批量制作
 
@@ -150,6 +160,14 @@ assert len(packets) == task["packet_count"] == 9
 format 取 csv、jsonl 或 matrix，source 传原文。CSV 表头和 JSONL 键使用会话字段，可按行指定 template_id、seed、start_time。矩阵为字段到非空数组的 JSON 对象。单行种子覆盖全局值，缺省按全局种子加零基记录序号计算，最大值为 2 的 53 次方减 1，到达上限后回绕。起始时间默认在提交时固定。CSV 多行记录按首个物理行定位。文件名可含文字、数字、短横线、下划线及 {index}、{protocol}、{seed}。自动补齐序号及扩展名。
 
 每批最多 500 条、10000 包，输入最多 2097152 个字符，展开的配置快照上限 6 MiB。队列最多容纳 8 个任务，同时调度 2 批，共用 4 个工作线程。concurrency 取 1 至 4，fail_fast 为 true 时按单线程顺序处理并在首个错误处停止。终态有 success、partial、failed、cancelled。ZIP 中有 manifest.json、config.json、report.json、report.md、success/、reports/、failed/。各行实际文件名取清单中的 file，失败原因取 error。暂停或取消以记录为单位，取消后的 ZIP 包含已完成的结果及跳过的行号。
+
+### 1.3.1 的兼容行为
+
+- 同步与后台上传验证都会保留原件、文件名、大小和 SHA-256。任务详情可重试失败或取消的验证。旧版同步任务没有原件摘要时可查看和导出，重试返回 409 SOURCE_UNAVAILABLE，需要重新上传。原件摘要不一致返回 409 SOURCE_CORRUPT。
+- 生成任务在排队时保存配置。已成功写入配置的任务即使提前失败或取消，也能下载配置。生成失败不会发布 PCAP。验证失败仍可下载用户上传的原件。
+- 项目导入会核对上传原件、下载副本、任务快照和已声明的摘要。文件不一致时返回 422 INVALID_ARCHIVE，并回滚本次导入。校验用于发现不一致，不能证明归档来源。
+- 只有磁盘可用空间不足且数据库、制品目录及队列正常时，GET /ready 返回 503 和 LOW_DISK_SPACE。已保存的任务可查看、下载和导出。新任务返回 507。清理历史需单独预览和确认，再执行就绪检查。
+- 上传回读支持协商 ECN、末次握手 ACK 携带首段数据、合法的 SYN 和 FIN 重传，重传以警告显示。压缩正文按传输字节核对长度，未解码的字符集检查标记为部分检查。ICMPv6 Echo 会沿可解析的扩展首部链进行检查。
 
 ## 错误和限制
 

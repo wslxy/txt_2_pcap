@@ -8,11 +8,11 @@ import Timeline from './Timeline'
 import { Downloads, Failure, ImportFile, Loading, SafeDownload, Status, Tabs } from './ui'
 
 const examples = {
-  CSV: 'template_id,client_ip,server_ip,url,response_status,response_body,seed\nhttp-get,192.0.2.10,203.0.113.10,/welcome,200,你好,12\nhttp-404,192.0.2.11,203.0.113.10,/missing,404,未找到页面,13',
+  CSV: 'template_id,client_ip,server_ip,url,response_status,response_body,seed,capture_profile\nhttp-get,192.0.2.10,203.0.113.10,/welcome,200,你好,12,lan\nhttp-404,192.0.2.11,203.0.113.10,/missing,404,未找到页面,13,fixed',
   JSONL:
-    '{"template_id":"http-post","seed":10}\n{"protocol":"dns","dns_name":"example.test"}\n{"protocol":"icmp","request_body":"ping"}',
+    '{"template_id":"http-post","seed":10,"capture_profile":"lan","rtt_ms":2,"server_delay_ms":5}\n{"protocol":"dns","dns_name":"example.test","capture_profile":"fixed","interval":0.1}\n{"protocol":"icmp","request_body":"ping"}',
   参数矩阵:
-    '{\n  "client_ip": ["192.0.2.10", "192.0.2.11"],\n  "method": ["GET", "POST"],\n  "response_status": [200, 404]\n}',
+    '{\n  "client_ip": ["192.0.2.10", "192.0.2.11"],\n  "method": ["GET", "POST"],\n  "response_status": [200, 404],\n  "capture_profile": ["lan"]\n}',
 }
 const formats = { CSV: 'csv', JSONL: 'jsonl', 参数矩阵: 'matrix' }
 const extensions = { CSV: 'csv', JSONL: 'jsonl', 参数矩阵: 'json' }
@@ -68,7 +68,7 @@ function BatchCapture({ url, line, close }: { url: string; line: number; close: 
       <header className="page-header">
         <h3>输入行 {line} 的数据包</h3>
         <div className="row">
-          <SafeDownload className="btn small primary" href={url + '/pcap'}>
+          <SafeDownload className="btn small primary" href={url + '/pcap'} filename={'row-' + line + '.pcap'}>
             <Download />
             下载 PCAP
           </SafeDownload>
@@ -416,6 +416,10 @@ function BatchForm({ projectId }: { projectId: string }) {
             </label>
             <p className="muted">
               行内 seed 优先。省略时按全局种子和记录次序生成。每个结果文件单独回读验证。
+            </p>
+            <p className="muted">
+              capture_profile 可选 lan（局域网模拟）或 fixed（固定间隔）。lan 使用 rtt_ms 和
+              server_delay_ms（毫秒），fixed 使用 interval（秒）。行内设置优先于项目默认值。
             </p>
           </div>
         </section>

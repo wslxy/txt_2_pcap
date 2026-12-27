@@ -14,14 +14,14 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from pydantic import BaseModel, Field
 
-from packet_engine import SessionSpec
+from capture_formats import MAX_CAPTURE_SIZE, PCAPNG, classic_bytes
 from pcap_validation import report_markdown, validate_pcap
 
 from ..schemas import Name, Project, TaskLog
 from ..store import ACTIVE, APIError, Store, atomic_bytes, encode, new_id, now, project_record
 from ..templates import custom_template, make_template
+from .captures import SOURCE_NAMES, generation_snapshot, read_upload, upload_matches
 from .reports import write_report
-from capture_formats import PCAPNG, classic_bytes
 
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_EXPANDED = 128 * 1024 * 1024
@@ -29,7 +29,6 @@ MAX_ENTRIES = 4096
 FOLDERS = ("templates", "scenarios", "batch_jobs", "validation_reports", "artifacts")
 EXTENSIONS = {"pcap": ".pcap", "report": ".json", "markdown": ".md", "config": ".json",
               "zip": ".zip", "manifest": ".json", "classic": ".pcap"}
-SOURCE_NAMES = {"source.pcap", "source.pcapng"}
 
 
 class ArchivedTask(BaseModel):
@@ -114,27 +113,21 @@ def export_project(store: Store, project_id: str) -> bytes:
             task = store.get_task(task_id, include_report=False)
             folder = "batch_jobs" if task["kind"] == "batch" else "scenarios"
             task["file_keys"] = list(task["files"])
-            source_name = task.get("input_snapshot", {}).get("source_file")
-            if source_name:
-                if task["kind"] != "validate" or source_name not in SOURCE_NAMES:
-                    raise APIError(409, "SOURCE_UNAVAILABLE", "上传任务的原始文件信息无效")
-                source_path = store.task_dir(task_id) / source_name
-                if not source_path.is_file():
-                    raise APIError(409, "SOURCE_UNAVAILABLE", "上传任务的原始文件不存在，无法导出项目")
-                source_data = source_path.read_bytes()
-                snapshot = task["input_snapshot"]
-                if (len(source_data) != snapshot.get("source_size")
-                        or hashlib.sha256(source_data).hexdigest() != snapshot.get("source_sha256")):
-                    raise APIError(409, "SOURCE_CORRUPT", "上传任务原始文件摘要不匹配，无法导出项目")
-                task["source_file"] = source_name
+            source_data = None
+            if task["kind"] == "validate" and task["input_snapshot"].get("source_file"):
+                source_data = read_upload(store, task)
+                task["source_file"] = task["input_snapshot"]["source_file"]
             record = ArchivedTask.model_validate(task)
             add(f"{folder}/{task_id}.json", record.model_dump_json().encode())
             for key in record.file_keys:
                 path = store.download_path(task, key)
                 if total + path.stat().st_size > MAX_EXPANDED:
                     raise _too_large()
-                add(_member(task_id, key), path.read_bytes())
-            if record.source_file:
+                content = path.read_bytes()
+                if key == "pcap" and source_data is not None and content != source_data:
+                    raise APIError(409, "SOURCE_CORRUPT", "下载文件与上传原件不一致，无法导出项目")
+                add(_member(task_id, key), content)
+            if source_data is not None:
                 add(_source_member(task_id, record.source_file), source_data)
     if output.tell() > MAX_ARCHIVE:
         raise _too_large()
@@ -204,6 +197,25 @@ def _check_batch(task: dict, folder: Path) -> None:
     task["filename"] = task["files"]["zip"]
 
 
+def _archived_upload(archive: ZipFile, record: ArchivedTask) -> bytes | None:
+    """Keep older digest-less synchronous captures readable without making them retryable."""
+    snapshot = record.input_snapshot
+    declared = {"source_file", "source_size", "source_sha256"}.intersection(snapshot)
+    present = {name for name in SOURCE_NAMES if _source_member(record.id, name) in archive.NameToInfo}
+    if not declared and not present and record.source_file is None:
+        return None
+    if (record.kind != "validate" or record.source_file not in SOURCE_NAMES
+            or present != {record.source_file} or record.source_file != snapshot.get("source_file")):
+        raise ValueError("归档上传源文件与任务快照不一致")
+    member = archive.getinfo(_source_member(record.id, record.source_file))
+    if member.file_size > MAX_CAPTURE_SIZE:
+        raise ValueError("归档上传源文件大小超过限制")
+    data = archive.read(member)
+    if not upload_matches(snapshot, data):
+        raise ValueError("归档上传源文件摘要不匹配")
+    return data
+
+
 def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_id: str,
                   templates: dict, created: list[Path]) -> dict:
     task_id = new_id()
@@ -218,22 +230,24 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
     task["logs"].append({"time": now(), "message": "从项目归档恢复"})
     if len(record.file_keys) != len(set(record.file_keys)):
         raise ValueError("归档制品名称重复")
+    source_data = _archived_upload(archive, record)
+    if record.kind == "validate" and record.random_seed is not None:
+        raise ValueError("验证任务不应包含生成种子")
+    expected = generation_snapshot(task) if record.kind == "generate" else None
     for key in record.file_keys:
         data = archive.read(_member(record.id, key))
         if key == "config" and json.loads(data) != record.input_snapshot:
             raise ValueError("配置文件与任务快照不一致")
+        if key == "pcap" and record.kind == "validate":
+            if len(data) != record.input_snapshot.get("size") or (source_data is not None and data != source_data):
+                raise ValueError("验证任务的下载文件与原始上传不一致")
         name = {"pcap": f"capture-{task_id[:8]}.pcap", "zip": "batch.zip", "markdown": "report.md"}
         if key == "pcap" and data.startswith(PCAPNG):
             name["pcap"] += "ng"
         path = folder / name.get(key, key + EXTENSIONS[key])
         atomic_bytes(path, data)
         store.link_file(task, key, path.name)
-    if record.source_file:
-        source_data = archive.read(_source_member(record.id, record.source_file))
-        snapshot = task.get("input_snapshot", {})
-        if (len(source_data) != snapshot.get("source_size")
-                or hashlib.sha256(source_data).hexdigest() != snapshot.get("source_sha256")):
-            raise ValueError("归档上传源文件摘要不匹配")
+    if source_data is not None:
         atomic_bytes(folder / record.source_file, source_data)
     if record.kind == "batch":
         _check_batch(task, folder)
@@ -241,7 +255,6 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
         if record.kind == "generate" and record.status != "success":
             raise ValueError("失败的生成任务不得发布文件")
         path = folder / task["files"]["pcap"]
-        expected = SessionSpec.model_validate(record.input_snapshot) if record.kind == "generate" else None
         report = validate_pcap(path, expected=expected)
         if record.status == "success" and not report["passed"]:
             raise ValueError("导入制品重新校验失败")

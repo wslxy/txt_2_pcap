@@ -51,10 +51,15 @@ export interface Scenario {
   vlan_priority: number
   seed: number | null
   start_time: number | null
+  capture_profile: 'fixed' | 'lan'
+  rtt_ms: number
+  server_delay_ms: number
   interval: number
   window: number
   mss: number
   tcp_timestamp: boolean
+  tcp_clock?: 'capture' | 'legacy_index'
+  separate_fin_acks: boolean
   tcp_mode: 'full' | 'handshake' | 'rst'
   client_isn: number | null
   server_isn: number | null
@@ -94,10 +99,14 @@ export const defaults: Scenario = {
   vlan_priority: 0,
   seed: null,
   start_time: null,
+  capture_profile: 'lan',
+  rtt_ms: 2,
+  server_delay_ms: 5,
   interval: 0.1,
   window: 8192,
   mss: 1460,
   tcp_timestamp: false,
+  separate_fin_acks: false,
   tcp_mode: 'full',
   client_isn: null,
   server_isn: null,
@@ -122,6 +131,21 @@ export const defaults: Scenario = {
   modbus_register: 0,
   modbus_value: 42,
   overrides: [],
+}
+
+export const captureProfiles = { lan: '局域网模拟', fixed: '固定间隔' }
+
+export function scenarioWithDefaults(...sources: (Partial<Scenario> | undefined)[]): Scenario {
+  const spec = { ...defaults }
+  for (const source of sources) {
+    if (!source) continue
+    // Old saved sessions and projects can explicitly request an interval of zero.
+    if (source.interval != null && source.capture_profile == null) spec.capture_profile = 'fixed'
+    Object.assign(spec, source)
+  }
+  // A fresh edit always follows the visible packet times, including imported drafts.
+  spec.tcp_clock = 'capture'
+  return spec
 }
 
 export interface Project {
@@ -156,6 +180,7 @@ export type CheckState = 'passed' | 'warning' | 'failed' | 'skipped'
 export interface Packet {
   index: number
   time: number
+  timestamp_ns?: string
   relative_time: number
   src: string
   dst: string
@@ -188,6 +213,19 @@ export interface Tshark {
   version?: string | null
   [key: string]: unknown
 }
+export interface CaptureSummary {
+  source: 'synthetic' | 'unknown'
+  profile: Scenario['capture_profile'] | null
+  link_type: 'Ethernet' | 'NULL' | 'LOOP' | null
+  duration_ms: number | null
+  interval_us: { min: number; median: number; max: number } | null
+  ipv4_packets: number
+  ipv4_id_unique: number
+  tcp_mss: number[]
+  short_ethernet_frames: number
+  over_mtu_packets: number
+  notes: string[]
+}
 export interface Report {
   format?: 'pcap' | 'pcapng'
   wire_status?: 'passed' | 'failed'
@@ -198,6 +236,7 @@ export interface Report {
   packet_count: number
   checks: Check[]
   tshark: Tshark
+  capture_summary?: CaptureSummary
   scope_warnings?: string[]
   external_mismatches?: Array<{ packet: number; field: string; expected: unknown; actual: unknown }>
 }
@@ -234,6 +273,7 @@ export interface Task {
   started_at: string
   finished_at: string | null
   downloads: Record<string, string>
+  artifacts?: Record<string, { filename: string }>
   random_seed: number | null
   error_code: string | null
   error_message: string | null

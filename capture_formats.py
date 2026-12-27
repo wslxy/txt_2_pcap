@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from fractions import Fraction
 from pathlib import Path
 
 from packet_engine import MAX_PACKETS
@@ -95,23 +96,28 @@ def ng_records(path: Path):
                 if caplen != wirelen or not 14 <= caplen <= min(snaplen, 65535) or end > len(body):
                     raise ValueError(f"第 {index} 帧包长、抓取长度或 SnapLen 不一致")
                 opts = _options(body[end:], endian) if kind != 3 else {}
-                stamp = None if kind == 3 else offset + ((high << 32) + low) / scale
+                # Preserve sub-microsecond differences at large Unix epochs.
+                instant = None if kind == 3 else offset + Fraction((high << 32) + low, scale)
+                stamp = None if instant is None else float(instant)
                 metadata = {
                     "section": section,
                     "interface": interface,
                     "name": name,
                     "comment": opts.get(1, b"")[:256].decode("utf-8", "replace"),
                 }
+                if instant is not None:
+                    metadata["timestamp_ns"] = str(round(instant * 1_000_000_000))
+                    metadata["timestamp_us"] = str(round(instant * 1_000_000))
                 yield index, stamp, body[payload_at : payload_at + caplen], metadata
 
 
 def classic_bytes(path: Path) -> bytes:
     """Copy frame bytes exactly, rounding the timestamps to microseconds."""
     output = bytearray(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
-    for _, stamp, frame, _ in ng_records(path):
-        if stamp is None or not 0 <= round(stamp * 1_000_000) < 2**32 * 1_000_000:
+    for _, stamp, frame, metadata in ng_records(path):
+        if stamp is None or not 0 <= int(metadata["timestamp_us"]) < 2**32 * 1_000_000:
             raise ValueError("时间戳缺失或超出经典 PCAP 范围")
-        seconds, micros = divmod(round(stamp * 1_000_000), 1_000_000)
+        seconds, micros = divmod(int(metadata["timestamp_us"]), 1_000_000)
         output.extend(struct.pack("<IIII", seconds, micros, len(frame), len(frame)))
         output.extend(frame)
     if len(output) == 24:

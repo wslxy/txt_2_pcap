@@ -1,6 +1,14 @@
 import { useState } from 'react'
 import { ChevronDown } from 'lucide-react'
-import { statusNames, valueText, type CheckState, type Packet, type Report } from './model'
+import {
+  captureProfiles,
+  statusNames,
+  valueText,
+  type CaptureSummary,
+  type CheckState,
+  type Packet,
+  type Report,
+} from './model'
 import { Status } from './ui'
 
 const states: CheckState[] = ['failed', 'warning', 'passed', 'skipped']
@@ -8,6 +16,75 @@ interface Props {
   report: Report
   packets: Packet[]
   select: (index: number) => void
+}
+
+function CaptureFeatures({ summary }: { summary: CaptureSummary }) {
+  const { profile, interval_us: gaps, duration_ms: duration, link_type: link } = summary
+  const origin =
+    summary.source === 'synthetic'
+      ? '合成流量' + (profile ? ' · ' + captureProfiles[profile] : '')
+      : '来源未知'
+  return (
+    <details className="disclosure">
+      <summary>
+        <strong>抓包特征</strong>
+        <span>{origin}</span>
+        <ChevronDown />
+      </summary>
+      <dl className="pairs">
+        <div>
+          <dt>链路类型</dt>
+          <dd>{link === 'NULL' || link === 'LOOP' ? link + '（回环）' : (link ?? '未识别')}</dd>
+        </div>
+        <div>
+          <dt>抓包时长</dt>
+          <dd>{duration == null ? '无法计算' : duration + ' 毫秒'}</dd>
+        </div>
+        {gaps && (
+          <div>
+            <dt>包间隔（微秒）</dt>
+            <dd>
+              最短 {gaps.min} · 中位数 {gaps.median} · 最长 {gaps.max}
+            </dd>
+          </div>
+        )}
+        {summary.ipv4_packets > 0 && (
+          <div>
+            <dt>IPv4 标识</dt>
+            <dd>
+              {summary.ipv4_packets} 个包，{summary.ipv4_id_unique} 个不同 ID
+            </dd>
+          </div>
+        )}
+        {summary.tcp_mss.length > 0 && (
+          <div>
+            <dt>TCP SYN 声明的 MSS</dt>
+            <dd>{summary.tcp_mss.join('、')} 字节</dd>
+          </div>
+        )}
+        {link === 'Ethernet' && (
+          <div>
+            <dt>不足 60 字节的帧</dt>
+            <dd>{summary.short_ethernet_frames} 个</dd>
+          </div>
+        )}
+        <div>
+          <dt>超过 1500 字节的 IP 包</dt>
+          <dd>{summary.over_mtu_packets} 个</dd>
+        </div>
+        {summary.notes.length > 0 && (
+          <div>
+            <dt>如何解读</dt>
+            <dd className="stack">
+              {summary.notes.map((note) => (
+                <p key={note}>{note}</p>
+              ))}
+            </dd>
+          </div>
+        )}
+      </dl>
+    </details>
+  )
 }
 
 export default function ReportView({ report, packets, select }: Props) {
@@ -65,6 +142,7 @@ export default function ReportView({ report, packets, select }: Props) {
           项，请查看失败的检查项。
         </div>
       )}
+      {report.capture_summary && <CaptureFeatures summary={report.capture_summary} />}
       <div className="report-checks">
         {checks.slice(0, limit).map((row, i) => (
           <article className="report-check" key={row.field + '-' + i}>

@@ -268,7 +268,8 @@ def test_pcapng_conversion_and_indexed_history(api, tmp_path):
 
 def test_low_space_blocks_submission_without_an_orphan(api, monkeypatch):
     monkeypatch.setattr(api.app.state.store, "reserve_bytes", 2**62)
-    assert api.get("/api/ready").status_code == 503
+    ready = api.get("/api/ready")
+    assert ready.status_code == 503 and ready.json()["code"] == "LOW_DISK_SPACE"
     for url, body in [
         ("/api/jobs", {}),
         ("/api/generate", {}),
@@ -277,6 +278,22 @@ def test_low_space_blocks_submission_without_an_orphan(api, monkeypatch):
         result = api.post(url, json=body)
         assert result.status_code == 507 and result.json()["code"] == "LOW_DISK_SPACE"
     assert not api.get("/api/tasks").json()
+
+
+def test_low_space_permits_cleanup_but_does_not_hide_queue_failure(api, monkeypatch):
+    task = api.post("/api/generate", json={}).json()
+    with monkeypatch.context() as patch:
+        patch.setattr(api.app.state.store, "reserve_bytes", 2**62)
+        assert api.get(task["downloads"]["pcap"]).status_code == 200
+        assert api.get("/api/projects/default/export").status_code == 200
+        url = "/api/projects/default/cleanup"
+        ids = api.post(url, json={"days": 0}).json()["task_ids"]
+        assert ids == [task["id"]]
+        assert api.post(url, json={"days": 0, "confirmed_ids": ids}).json()["deleted"]
+        patch.setattr(api.app.state.jobs, "stats", lambda: {"open": False})
+        other = api.get("/api/ready")
+        assert other.status_code == 503 and "code" not in other.json()
+    assert api.get("/api/ready").json()["ready"]
 
 
 def test_compact_list_and_cached_batch_item_still_check_integrity(api, monkeypatch):

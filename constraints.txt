@@ -1,4 +1,4 @@
-# Reproducible Python dependency set used by the 1.1.1 CI and release build.
+# Reproducible Python dependency set used by Studio CI and release builds.
 # Update this file deliberately with a fresh cross-platform CI run.
 annotated-doc==0.0.7
 annotated-types==0.8.0

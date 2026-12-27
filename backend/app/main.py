@@ -21,6 +21,7 @@ from starlette.exceptions import HTTPException
 from pcap_validation import MAX_CAPTURE_SIZE, tshark_info
 
 from . import VERSION
+from .migrations import SCHEMA_VERSION
 from .schemas import Cleanup, Project, Scenario, Template, input_issue
 from .services.captures import generate, preview, validate_upload
 from .services.jobs import CaptureJobs
@@ -334,7 +335,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         evidence["queue"] = app.state.batch_queue.stats()
         evidence["jobs"] = jobs.stats()
         evidence["frontend_built"] = (FRONTEND / "index.html").is_file()
-        evidence["ready"] = evidence["ready"] and evidence["queue"]["open"] and evidence["jobs"]["open"]
+        queues_open = evidence["queue"]["open"] and evidence["jobs"]["open"]
+        evidence["ready"] = evidence["ready"] and queues_open
+        if (queues_open and evidence["database"] and evidence["schema_version"] == SCHEMA_VERSION
+                and evidence["artifacts_writable"] and evidence["free_bytes"] is not None
+                and evidence["free_bytes"] <= evidence["reserve_bytes"]):
+            evidence.update(code="LOW_DISK_SPACE", message="磁盘可用空间不足，已暂停接收新任务。")
         status_code = 200 if evidence["ready"] else 503
         return JSONResponse({"status": "ready" if evidence["ready"] else "not_ready", **evidence}, status_code=status_code)
 

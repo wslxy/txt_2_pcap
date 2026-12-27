@@ -298,6 +298,7 @@ def test_tshark_adapter_respects_unavailable_and_parses_output(path, monkeypatch
         output = []
         for row in rows:
             fields = {"frame.number": row["index"], "_ws.col.Protocol": "UDP", "ip.src": row["src"],
+                      "ip.id": row["layers"]["IPv4"]["id"], "ip.ttl": row["layers"]["IPv4"]["ttl"],
                       "ip.dst": row["dst"], "udp.srcport": row["sport"], "udp.dstport": row["dport"],
                       "ip.checksum.status": 1, "udp.checksum.status": 1}
             output.append("\t".join(str(fields.get(f, "")) for f in FIELDS))
