@@ -6,6 +6,7 @@ import { request, useTasks, useTemplateSummaries } from './api'
 import { dateTime, type Packet, type Report, type Task } from './model'
 import Timeline from './Timeline'
 import { Downloads, Failure, ImportFile, Loading, SafeDownload, Status, Tabs } from './ui'
+import { Coverage, RowEditor, usePreflight, type Corrections, type Item, type Preview } from './BatchReview'
 
 const examples = {
   CSV: 'template_id,client_ip,server_ip,url,response_status,response_body,seed,capture_profile\nhttp-get,192.0.2.10,203.0.113.10,/welcome,200,你好,12,lan\nhttp-404,192.0.2.11,203.0.113.10,/missing,404,未找到页面,13,fixed',
@@ -23,26 +24,6 @@ const instructions = {
 }
 const inProgress = ['queued', 'running', 'paused', 'cancelling']
 type Mode = keyof typeof formats
-interface Item {
-  line: number
-  index?: number
-  seed: number | null
-  protocol: string | null
-  error: string
-  packet_count: number
-  file?: string
-  reused?: boolean
-  status?: 'success' | 'failed' | 'skipped'
-  checks?: Record<'passed' | 'warning' | 'failed' | 'skipped', number>
-}
-interface Preflight {
-  total: number
-  valid: number
-  packet_count: number
-  items: Item[]
-  seed: number
-  start_time: number
-}
 interface BatchTask extends Task {
   completed: number
   succeeded: number
@@ -50,7 +31,11 @@ interface BatchTask extends Task {
   total: number
   items: Item[]
   logs: { time: string; message: string }[]
-  input_snapshot: { request: { format: string; concurrency: number; fail_fast: boolean } }
+  input_snapshot: {
+    request: { format: string; concurrency: number; fail_fast: boolean }
+    rows: { scenario?: object | null; unresolved?: object | null }[]
+    revision?: { parent_task_id: string; retry_indices: number[]; edited_indices: number[] }
+  }
 }
 
 function BatchCapture({ url, line, close }: { url: string; line: number; close: () => void }) {
@@ -84,11 +69,36 @@ function BatchCapture({ url, line, close }: { url: string; line: number; close: 
   )
 }
 
-function Items({ items, taskId }: { items: Item[]; taskId?: string }) {
+function Items({
+  items,
+  taskId,
+  selection,
+  toggle,
+  editRow,
+  edits,
+  enabled = true,
+  includeSkipped,
+}: {
+  items: Item[]
+  taskId?: string
+  selection?: number[]
+  toggle?: (index: number) => void
+  editRow?: (item: Item) => void
+  edits?: Corrections
+  enabled?: boolean
+  includeSkipped?: boolean
+}) {
   const [failedOnly, setFailedOnly] = useState(false)
   const [selected, setSelected] = useState<Item>()
   const rows = failedOnly
-    ? items.filter((i) => i.status === 'failed' || i.status === 'skipped' || i.error || i.checks?.warning)
+    ? items.filter(
+        (i) =>
+          i.status === 'failed' ||
+          i.status === 'skipped' ||
+          i.error ||
+          i.checks?.warning ||
+          i.semantic_status === 'partial',
+      )
     : items
   return (
     <div className="stack">
@@ -108,31 +118,52 @@ function Items({ items, taskId }: { items: Item[]; taskId?: string }) {
           <caption className="sr-only">批量逐行结果</caption>
           <thead>
             <tr>
+              {toggle && <th scope="col">选择</th>}
               <th scope="col">输入行</th>
               <th scope="col">协议</th>
               <th scope="col">种子</th>
               <th scope="col">包数</th>
               <th scope="col">状态</th>
+              <th scope="col">检查范围</th>
               <th scope="col">文件或说明</th>
+              {editRow && <th scope="col">修订</th>}
             </tr>
           </thead>
           <tbody>
             {rows.map((item) => (
               <tr key={item.line}>
-                <td>{item.line}</td>
-                <td>{item.protocol?.toUpperCase() || '—'}</td>
-                <td>{item.seed ?? '—'}</td>
-                <td>{item.packet_count}</td>
-                <td>
+                {toggle && (
+                  <td className="batch-select">
+                    <input
+                      type="checkbox"
+                      aria-label={'选择输入行 ' + item.line}
+                      checked={selection?.includes(item.index) ?? false}
+                      disabled={!enabled}
+                      onChange={() => toggle(item.index)}
+                    />
+                  </td>
+                )}
+                <td className="batch-line">{item.line}</td>
+                <td className="batch-proto">{item.protocol?.toUpperCase() || '—'}</td>
+                <td className="batch-seed">{item.seed ?? '—'}</td>
+                <td className="batch-count">{item.packet_count}</td>
+                <td className="batch-state">
                   {item.status === 'skipped' ? (
                     '已跳过'
+                  ) : !item.status && !item.error ? (
+                    '可构造'
+                  ) : !taskId && item.status === 'success' ? (
+                    <Status value="passed" />
                   ) : (
-                    <Status value={item.status || (item.error ? 'failed' : 'passed')} />
+                    <Status value={item.status || 'failed'} />
                   )}
                   {!!item.checks?.warning && <Status value="warning" />}
                   {item.reused && <span className="muted"> · 已复用</span>}
                 </td>
-                <td>
+                <td className="batch-scope">
+                  {item.wire_status || item.semantic_status ? <Coverage row={item} /> : '未检查'}
+                </td>
+                <td className="batch-message">
                   {taskId && item.file && item.status === 'success' ? (
                     <button
                       className="link"
@@ -142,9 +173,31 @@ function Items({ items, taskId }: { items: Item[]; taskId?: string }) {
                       {item.file}
                     </button>
                   ) : (
-                    item.error || item.file || '可生成'
+                    item.error || item.file || (item.status ? '已回读验证' : '尚未回读验证')
+                  )}
+                  {item.issue && (
+                    <span className="batch-issue muted">
+                      {item.issue.packet ? '第 ' + item.issue.packet + ' 包 · ' : ''}
+                      <code>{item.issue.field}</code>　{item.issue.suggestion || item.issue.message}
+                    </span>
                   )}
                 </td>
+                {editRow && (
+                  <td className="batch-action">
+                    {(!taskId ||
+                      item.status === 'failed' ||
+                      (includeSkipped && item.status === 'skipped')) && (
+                      <button
+                        className="link"
+                        disabled={!enabled}
+                        aria-label={'修正输入行 ' + item.line}
+                        onClick={() => editRow(item)}
+                      >
+                        {edits?.[item.index] ? '已修订' : '修正'}
+                      </button>
+                    )}
+                  </td>
+                )}
               </tr>
             ))}
           </tbody>
@@ -166,13 +219,20 @@ function Items({ items, taskId }: { items: Item[]; taskId?: string }) {
 function BatchDetails({ id }: { id: string }) {
   const navigate = useNavigate()
   const cache = useQueryClient()
+  const [editing, setEditing] = useState<Item>()
+  const [edits, setEdits] = useState<Corrections>({})
+  const [includeSkipped, setIncludeSkipped] = useState(false)
   const query = useQuery({
     queryKey: ['batch', id],
     queryFn: () => request<BatchTask>('/batches/' + id),
     refetchInterval: (q) => (inProgress.includes(q.state.data?.status || '') ? 750 : false),
   })
   const action = useMutation({
-    mutationFn: (name: string) => request<BatchTask>('/batches/' + id + '/' + name, { method: 'POST' }),
+    mutationFn: (name: string) =>
+      request<BatchTask>('/batches/' + id + '/' + name, {
+        method: 'POST',
+        body: name === 'repair' ? JSON.stringify({ edits, include_skipped: includeSkipped }) : undefined,
+      }),
     onSuccess: (task) => {
       cache.setQueryData(['batch', task.id], task)
       cache.invalidateQueries({ queryKey: ['tasks'] })
@@ -191,6 +251,9 @@ function BatchDetails({ id }: { id: string }) {
   const active = inProgress.includes(task.status)
   const paused = task.status === 'paused'
   const job = task.input_snapshot?.request
+  const revision = task.input_snapshot?.revision
+  const skipped = task.items.filter((item) => item.status === 'skipped').length
+  const repairable = !active && !!task.downloads.zip && !!(task.failed_count || skipped)
   return (
     <div className="page">
       <header className="page-header">
@@ -252,6 +315,15 @@ function BatchDetails({ id }: { id: string }) {
             已成功 {task.succeeded} 条，失败 {task.failed_count} 条，共 {task.packet_count}{' '}
             个通过校验的数据包。
           </p>
+          {!active && <Coverage row={task} />}
+          {!active && skipped > 0 && <p className="muted">另有 {skipped} 行已跳过，未计入完成数量。</p>}
+          {revision && (
+            <p className="muted">
+              来源批次 {revision.parent_task_id.slice(0, 8)} · 计划重做 {revision.retry_indices.length} 条 ·
+              已修订 {revision.edited_indices.length} 条 · 已复用{' '}
+              {task.items.filter((item) => item.reused).length} 条
+            </p>
+          )}
           {paused && <p className="muted">已暂停分配新记录，正在处理的行会继续完成。</p>}
           {task.error_message && <div className="error">{task.error_message}</div>}
           {task.error_code === 'INTERRUPTED' && (
@@ -265,8 +337,60 @@ function BatchDetails({ id }: { id: string }) {
           <h2>逐行结果</h2>
         </div>
         <div className="panel-body">
+          {repairable && (
+            <div className="stack">
+              <div className="batch-review-actions">
+                {!!skipped && (
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={includeSkipped}
+                      disabled={action.isPending}
+                      onChange={(event) => {
+                        setIncludeSkipped(event.target.checked)
+                        if (!event.target.checked)
+                          setEdits(
+                            Object.fromEntries(
+                              Object.entries(edits).filter(
+                                ([i]) => task.items[Number(i) - 1]?.status === 'failed',
+                              ),
+                            ),
+                          )
+                      }}
+                    />
+                    包含跳过行（{skipped}）
+                  </label>
+                )}
+                <button
+                  className="btn primary small"
+                  disabled={action.isPending || (!task.failed_count && !includeSkipped)}
+                  onClick={() => action.mutate('repair')}
+                >
+                  {includeSkipped ? '重试失败及跳过行' : '仅重试失败行'}
+                </button>
+              </div>
+              <p className="muted">先在表格中修正问题行。新批次会复核并复用成功文件，原批次保持不变。</p>
+              {editing && (
+                <RowEditor
+                  item={editing}
+                  value={edits[editing.index] || {}}
+                  current={task.input_snapshot.rows[editing.index - 1]}
+                  repair
+                  close={() => setEditing(undefined)}
+                  save={(record) => setEdits((old) => ({ ...old, [editing.index]: record }))}
+                />
+              )}
+            </div>
+          )}
           {task.items.length ? (
-            <Items items={task.items} taskId={task.downloads.zip ? task.id : undefined} />
+            <Items
+              items={task.items}
+              taskId={task.downloads.zip ? task.id : undefined}
+              editRow={repairable ? setEditing : undefined}
+              enabled={!action.isPending}
+              edits={edits}
+              includeSkipped={includeSkipped}
+            />
           ) : active ? (
             <Loading>等待处理记录</Loading>
           ) : (
@@ -308,8 +432,13 @@ function BatchForm({ projectId }: { projectId: string }) {
   })
   const [fileError, setFileError] = useState('')
   const [reading, setReading] = useState(false)
+  const [editing, setEditing] = useState<Item>()
+  const [edits, setEdits] = useState<Corrections>({})
+  const [selection, setSelection] = useState<number[]>([])
+  const inspect = usePreflight()
   const job = {
     ...options,
+    edits,
     project_id: projectId,
     format: formats[mode],
     source: sources[mode],
@@ -318,11 +447,12 @@ function BatchForm({ projectId }: { projectId: string }) {
     start_time: options.start_time === '' ? null : Number(options.start_time),
   }
   const preview = useMutation({
-    mutationFn: () => request<Preflight>('/batches/preview', { method: 'POST', body: JSON.stringify(job) }),
+    mutationFn: (input: typeof job) =>
+      request<Preview>('/batches/preview', { method: 'POST', body: JSON.stringify(input) }),
   })
   const launch = useMutation({
-    mutationFn: (data: Preflight) =>
-      request<BatchTask>('/batches', {
+    mutationFn: (data: Preview) =>
+      request<BatchTask>('/batches?fingerprint=' + data.fingerprint, {
         method: 'POST',
         body: JSON.stringify({ ...job, seed: data.seed, start_time: data.start_time }),
       }),
@@ -333,6 +463,8 @@ function BatchForm({ projectId }: { projectId: string }) {
   })
   function reset() {
     preview.reset()
+    inspect.reset()
+    setSelection([])
     launch.reset()
     setFileError('')
   }
@@ -342,6 +474,7 @@ function BatchForm({ projectId }: { projectId: string }) {
   }
   function load(text: string) {
     setSources({ ...sources, [mode]: text })
+    setEdits({})
     reset()
   }
   async function readFile(file: File) {
@@ -368,7 +501,14 @@ function BatchForm({ projectId }: { projectId: string }) {
   }
   const recent = tasks.data?.filter((t) => t.kind === 'batch').slice(0, 5)
   const check = preview.data
-  const busy = reading || preview.isPending || launch.isPending
+  const busy = reading || preview.isPending || launch.isPending || inspect.busy
+  const evaluated =
+    inspect.result?.status === 'completed' && inspect.result.fingerprint === check?.fingerprint
+      ? new Map(inspect.result.items.map((item) => [item.index, item]))
+      : undefined
+  const visibleItems = check?.items.map((item) => ({ ...item, ...evaluated?.get(item.index) })) ?? []
+  const checked = inspect.result
+  const frozen = { ...job, seed: check?.seed ?? job.seed, start_time: check?.start_time ?? job.start_time }
   return (
     <div className="page">
       <header className="page-header">
@@ -385,6 +525,7 @@ function BatchForm({ projectId }: { projectId: string }) {
             value={mode}
             change={(m) => {
               setMode(m)
+              setEdits({})
               reset()
             }}
           />
@@ -405,6 +546,20 @@ function BatchForm({ projectId }: { projectId: string }) {
                 载入示例
               </button>
             </div>
+            {!!Object.keys(edits).length && (
+              <div className="scope-note">
+                已修订 {Object.keys(edits).length} 条。切换格式或修改原文会清空修订。
+                <button
+                  className="link"
+                  onClick={() => {
+                    setEdits({})
+                    reset()
+                  }}
+                >
+                  撤销全部修订
+                </button>
+              </div>
+            )}
             <label className="field">
               {mode} 内容<small>{instructions[mode]}</small>
               <textarea
@@ -500,7 +655,10 @@ function BatchForm({ projectId }: { projectId: string }) {
               type="button"
               className="btn primary"
               disabled={!sources[mode].trim() || !options.name.trim()}
-              onClick={() => preview.mutate()}
+              onClick={() => {
+                reset()
+                preview.mutate(job)
+              }}
             >
               <ListChecks />
               {preview.isPending ? '检查中…' : '预览并检查'}
@@ -515,7 +673,7 @@ function BatchForm({ projectId }: { projectId: string }) {
             <button
               className="btn primary"
               onClick={() => launch.mutate(check)}
-              disabled={busy || !check.valid}
+              disabled={busy || !check.valid || !!inspect.error}
             >
               <Play />
               {launch.isPending ? '正在提交…' : '开始制作'}
@@ -523,15 +681,83 @@ function BatchForm({ projectId }: { projectId: string }) {
           </header>
           <div className="panel-body stack">
             <p>
-              共 {check.total} 条，可生成 {check.valid} 条，异常 {check.total - check.valid} 条。预计{' '}
-              {check.packet_count} 个包。
+              共 {check.total} 条，快速检查可构造 {check.valid} 条，输入异常 {check.total - check.valid} 条。
+              预计 {check.packet_count} 个包。正式制作时仍会逐行回读验证。
             </p>
+            <div className="batch-review-actions">
+              <button
+                className="btn small"
+                disabled={busy}
+                onClick={() => inspect.begin(frozen, check.fingerprint)}
+              >
+                完整预检全部
+              </button>
+              <button
+                className="btn small"
+                disabled={busy || !selection.length}
+                onClick={() => inspect.begin({ ...frozen, indices: selection }, check.fingerprint)}
+              >
+                预检选中行（{selection.length}）
+              </button>
+              {!!selection.length && (
+                <button className="link" disabled={busy} onClick={() => setSelection([])}>
+                  清空选择
+                </button>
+              )}
+              {inspect.busy && (
+                <>
+                  <progress max={checked?.total || 1} value={checked?.completed ?? 0} />
+                  <span>
+                    {checked?.status === 'cancelling' ? '正在取消' : '正在预检'} {checked?.completed ?? 0} /{' '}
+                    {checked?.total || '…'}
+                  </span>
+                </>
+              )}
+              {inspect.cancel && (
+                <button className="btn small danger" onClick={inspect.cancel}>
+                  取消预检
+                </button>
+              )}
+            </div>
+            <Failure error={inspect.error} />
+            {checked?.status === 'cancelled' && <p className="muted">已取消预检，未发布文件。</p>}
+            {evaluated && checked && (
+              <p className="scope-note">
+                完整预检 {checked.total} 条，通过 {checked.items.filter((i) => i.status === 'success').length}{' '}
+                条，失败 {checked.items.filter((i) => i.status === 'failed').length} 条，未选{' '}
+                {check.total - checked.total} 条。
+              </p>
+            )}
             {check.total !== check.valid && (
               <p className="muted">
                 {options.fail_fast ? '将在第一条错误处停止。' : '错误行将写入清单，其余记录继续生成。'}
               </p>
             )}
-            <Items items={check.items} />
+            <Items
+              items={visibleItems}
+              enabled={!busy}
+              editRow={setEditing}
+              edits={edits}
+              selection={selection}
+              toggle={(index) =>
+                setSelection((prev) =>
+                  prev.includes(index) ? prev.filter((n) => n !== index) : [...prev, index],
+                )
+              }
+            />
+            {editing && (
+              <RowEditor
+                item={editing}
+                value={editing.record || {}}
+                close={() => setEditing(undefined)}
+                save={(record) => {
+                  const revised = { ...edits, [editing.index]: record }
+                  setEdits(revised)
+                  reset()
+                  preview.mutate({ ...frozen, edits: revised })
+                }}
+              />
+            )}
           </div>
         </section>
       )}

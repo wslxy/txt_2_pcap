@@ -7,7 +7,7 @@
 | Ubuntu，Python 3.11、3.12、3.13 和 Windows，Python 3.13 | 使用 `constraints.txt` 安装已验证的 Python 依赖，执行 pip check，Node.js 22 安装锁定依赖，Python 编译、pytest、CLI 严格编码冒烟、TypeScript 类型检查、Vite 生产构建 | 每个环境独立的 reports 归档，包含 `.test-tmp/pytest.xml` |
 | 上述 Ubuntu Python 3.13 环境 | 额外安装 Chromium，连接隔离的本机 Uvicorn 执行 Playwright，成功后构建发布包 | 浏览器 JUnit XML、失败时的截图，成功时另有 studio-bundle |
 
-缺少 TShark 时，两条依赖真实工具的测试可跳过。Scapy 验证、模拟外部差异检查和构建仍会执行。对照结果应以实际安装 TShark 的验收记录为准。
+Ubuntu Python 3.13 任务安装并确认 TShark 可用，其他环境缺少工具时两条外部验证测试可跳过。两个版本都用 examples/edition-parity.json 检查 31 份按固定参数生成的文件。修改引擎后必须先确认协议和兼容影响再审查基准变更。Scapy 验证、模拟外部差异检查和构建仍会执行。对照结果应以实际安装 TShark 的验收记录为准。
 
 ## Windows 本地复现
 

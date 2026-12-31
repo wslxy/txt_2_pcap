@@ -1,0 +1,124 @@
+.analysis-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.analysis-letter {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  font: 700 15px var(--mono);
+  background: var(--accent);
+  color: var(--accent-text);
+}
+.analysis .packet-link {
+  color: #245da0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.analysis .segments button {
+  padding: 7px 12px;
+}
+.analysis-table table {
+  table-layout: fixed;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.analysis-table th:first-child {
+  width: 27%;
+}
+.analysis-table td:not(:first-child) {
+  font-family: var(--mono);
+}
+.analysis-change td:not(:first-child) {
+  background: #fff8e4;
+}
+.analysis-payload {
+  min-width: 0;
+  background: #f2f7fe;
+  border-inline-start: 3px solid #568ac9;
+  padding: 14px;
+  border-radius: 5px;
+}
+.analysis-payload.reverse {
+  background: #eff8f3;
+  border-color: #479978;
+}
+.analysis-payload pre {
+  margin-top: 10px;
+}
+.analysis-payload .btn {
+  margin-inline-start: auto;
+}
+.analysis-payload p {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.analysis-payload mark {
+  color: var(--text);
+  background: #ffda60;
+  border-radius: 2px;
+}
+.analysis-search label {
+  display: flex;
+  align-items: center;
+  position: relative;
+  flex: 1 1 220px;
+  max-width: 390px;
+  min-width: 0;
+}
+.analysis .analysis-search input[type='search'] {
+  padding-inline-start: 36px;
+}
+.analysis-search svg {
+  position: absolute;
+  inset-inline-start: 11px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.analysis-pick-help > span {
+  margin-inline-end: auto;
+}
+.analysis-diffs,
+.analysis-messages,
+.analysis-frames {
+  max-height: 420px;
+  overflow: auto;
+}
+.analysis-diffs > div,
+.analysis-messages > div {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.analysis-messages > div {
+  flex-direction: column;
+}
+.analysis-frames th {
+  position: sticky;
+  top: 0;
+}
+@media (max-width: 1024px) {
+  .analysis-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 580px) {
+  .analysis-table td,
+  .analysis-table th {
+    padding: 8px 6px;
+    font-size: 13px;
+  }
+  .analysis .segments button {
+    padding-inline: 9px;
+  }
+  .analysis .tabs button {
+    padding-inline: 8px;
+    font-size: 14px;
+  }
+}

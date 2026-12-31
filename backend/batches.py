@@ -6,20 +6,23 @@ import json
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from functools import lru_cache
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Literal
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.responses import Response
 
 from packet_engine import SessionSpec, build_packets, write_pcap
 from pcap_validation import MAX_CAPTURE_SIZE, validate_pcap
 from .app.services.batch_input import (
-    MAX_BATCH_PACKETS, MAX_ROWS, MAX_SNAPSHOT, BatchItem, BatchJob, prepare,
+    MAX_BATCH_PACKETS, MAX_ROWS, MAX_SNAPSHOT, BatchItem, BatchJob, BatchRepair, BatchRevision, fingerprint,
+    prepare, preview_items, repair_rows,
 )
+from .app.services.batch_preflight import Preflights, PreflightRequest, coverage, report_summary
 from .app.store import ACTIVE, APIError, Store, atomic_bytes, checked_path, encode, public_task
 
 
@@ -41,11 +44,11 @@ def _run_item(folder: Path, job: BatchJob, index: int, row: BatchItem) -> dict:
         try:
             packets = build_packets(spec)
             write_pcap(path, packets)
-            report = validate_pcap(path, expected=spec)
+            report = validate_pcap(path, expected=spec, include_dump=False)
             report.pop("packets", None)
             result["report"] = f"reports/{stem}.json"
             atomic_bytes(folder / result["report"], encode(report).encode())
-            result["checks"] = report["counts"]
+            result.update(report_summary(report))
             if report["passed"] and not report["counts"]["failed"] and report["packet_count"] == len(packets):
                 result.update(status="success", packet_count=len(packets), file="success/" + path.name,
                               sha256=hashlib.sha256(path.read_bytes()).hexdigest())
@@ -76,18 +79,21 @@ def _publish(store: Store, task_id: str, items: list[dict], status: str) -> None
     folder = store.task_dir(task_id)
     task = store.get_task(task_id)
     manifest = {key: task[key] for key in ("task_id", "project_id", "engine_version", "scapy_version", "random_seed")}
-    manifest.update(status=status, total=len(items), items=items, **_progress(items))
+    if revision := task["input_snapshot"].get("revision"):
+        manifest["revision"] = revision
+    manifest.update(status=status, total=len(items), items=items, **_progress(items), **coverage(items))
     store.save_json(task_id, "manifest.json", manifest)
     counts = {key: sum(item.get("checks", {}).get(key, 0) for item in items)
               for key in ("passed", "warning", "failed", "skipped")}
-    report = {"status": status, "counts": counts, "items": items, **_progress(items)}
+    report = {"status": status, "counts": counts, "items": items, **_progress(items), **coverage(items)}
     store.save_json(task_id, "report.json", report)
     lines = ["# 批量制作结果", "", f"任务 {task_id} · {status}", "",
-             "| 编号 | 输入行 | 协议 | 种子 | 包数 | 状态 | 说明 |", "|---|---|---|---|---|---|---|"]
+             "| 编号 | 输入行 | 协议 | 种子 | 包数 | 状态 | 结构 | 语义 | 说明 |", "|---|---|---|---|---|---|---|---|---|"]
     for item in items:
         message = item["error"].replace("|", " / ").replace("\n", " ").replace("<", "&lt;")
         lines.append(f"| {item['index']} | {item['line']} | {item['protocol'] or '—'} | "
-                     f"{item['seed']} | {item['packet_count']} | {item['status']} | {message} |")
+                     f"{item['seed']} | {item['packet_count']} | {'已复用' if item.get('reused') else item['status']} | "
+                     f"{item.get('wire_status') or '未记录'} | {item.get('semantic_status') or '未记录'} | {message} |")
     atomic_bytes(folder / "report.md", ("\n".join(lines) + "\n").encode())
     temporary = folder / "batch.zip.tmp"
     try:
@@ -112,7 +118,8 @@ def _publish(store: Store, task_id: str, items: list[dict], status: str) -> None
     error = {}
     if manifest["failed_count"]:
         error = dict(error_code="BATCH_ITEM_FAILED", error_message="部分输入或生成结果未通过检查，详见清单")
-    store.update_task(task_id, publish=files, status=status, items=items, filename="batch.zip", **_progress(items), **error)
+    store.update_task(task_id, publish=files, status=status, items=items, filename="batch.zip",
+                      **_progress(items), **coverage(items), **error)
 
 
 class _Control:
@@ -151,8 +158,13 @@ class BatchQueue:
         self.jobs.shutdown(wait=True)
         self.workers.shutdown(wait=True)
 
-    def start(self, job: BatchJob, rows: list[BatchItem], *, resume: dict | None = None) -> dict:
+    def start(self, job: BatchJob, rows: list[BatchItem], *, resume: dict | None = None,
+              revision: dict | None = None) -> dict:
         snapshot = {"request": job.model_dump(), "rows": [row.model_dump() for row in rows]}
+        if revision:
+            snapshot["revision"] = revision
+        if len(encode(snapshot).encode()) > MAX_SNAPSHOT + 8192:
+            raise APIError(422, "BATCH_INPUT", "修订后的批次超过 6 MiB 配置限制")
         with self.condition:
             if self.closed or len(self.controls) >= 8:
                 raise APIError(429, "QUEUE_FULL", "本地批量队列已满，请稍后重试")
@@ -189,7 +201,7 @@ class BatchQueue:
             restored = []
             if resume and not control.cancelled:
                 restored = self._reuse(folder, job, rows, resume, control)
-                self.store.log(key, f"已复核并复用 {len(restored)} 条中断前的成功记录")
+                self.store.log(key, f"已复核并复用 {sum(bool(i.get('reused')) for i in restored)} 条历史成功记录")
             items = self._execute(key, folder, job, rows, control, restored)
             with self.condition:
                 control.finishing = True
@@ -200,6 +212,8 @@ class BatchQueue:
                 status = "cancelled"
             elif counts["failed_count"]:
                 status = "partial" if counts["succeeded"] else "failed"
+            elif counts["completed"] < len(rows):
+                status = "partial"
             _publish(self.store, key, items, status)
         except Exception as exc:
             self.store.log(key, f"任务处理异常（{type(exc).__name__}）")
@@ -213,36 +227,52 @@ class BatchQueue:
 
     def _reuse(self, folder: Path, job: BatchJob, rows: list[BatchItem], source: dict, control: _Control) -> list[dict]:
         restored = []
-        with self.store.hold_files(source["id"]):
+        repair = source.get("_repair")
+        with self.store.hold_files(source["id"]), _reuse_archive(self.store, source) as bundle:
             for item in source["items"]:
                 with self.condition:
                     self.condition.wait_for(lambda: not control.paused or control.cancelled)
                     if control.cancelled:
                         break
-                if item["status"] != "success":
-                    continue
                 index = item["index"]
-                spec = rows[index - 1].scenario
-                original = _item_path(self.store.task_dir(source["id"]), job, index, spec)
-                try:
-                    if original.stat().st_size > MAX_CAPTURE_SIZE:
-                        continue
-                    data = original.read_bytes()
-                except OSError:
-                    continue  # Copied archives and removed originals can still be rebuilt.
-                if hashlib.sha256(data).hexdigest() != item.get("sha256"):
+                row = rows[index - 1]
+                if item["status"] != "success":
+                    if repair and index not in repair:
+                        restored.append({**row.summary(), "index": index, "status": "skipped",
+                                         "packet_count": 0, "error": "本次未选择重做该跳过行"})
                     continue
+                spec = row.scenario
                 target = _item_path(folder, job, index, spec)
-                atomic_bytes(target, data)
-                report = validate_pcap(target, expected=spec)
-                if not report["passed"] or report["packet_count"] != item["packet_count"]:
+                try:
+                    if repair:
+                        if bundle is None:
+                            raise ValueError
+                        data = _verified_member(bundle, item)
+                    else:
+                        original = _item_path(self.store.task_dir(source["id"]), job, index, spec)
+                        if original.stat().st_size > MAX_CAPTURE_SIZE:
+                            raise ValueError
+                        data = original.read_bytes()
+                    if hashlib.sha256(data).hexdigest() != item.get("sha256"):
+                        raise ValueError
+                    atomic_bytes(target, data)
+                    report = validate_pcap(target, expected=spec, include_dump=False)
+                    if not report["passed"] or report["packet_count"] != item["packet_count"]:
+                        raise ValueError
+                except (OSError, BadZipFile, KeyError, ValueError, IndexError, TypeError):
                     target.unlink(missing_ok=True)
+                    if repair:
+                        failed = {**row.summary(), "index": index, "packet_count": 0, "status": "failed",
+                                  "error": "原成功文件缺失或复验失败，请从此批次重试该行"}
+                        self.store.checkpoint(folder.name, failed)
+                        restored.append(failed)
                     continue
                 report.pop("packets")
                 report_name = f"reports/{index:05d}.json"
                 atomic_bytes(folder / report_name, encode(report).encode())
-                saved = {**item, "file": "success/" + target.name, "report": report_name,
-                         "checks": report["counts"], "reused": True}
+                saved = {**row.summary(), "index": index, "status": "success", "sha256": item["sha256"],
+                         "file": "success/" + target.name, "report": report_name,
+                         **report_summary(report), "reused": True}
                 self.store.checkpoint(folder.name, saved)
                 restored.append(saved)
         return restored
@@ -326,6 +356,15 @@ class BatchQueue:
             self.condition.notify_all()
             return public_task(result)
 
+    def repair(self, key: str, request: BatchRepair) -> dict:
+        task = self.get(key)
+        if task["status"] in ACTIVE or "zip" not in task["files"]:
+            raise APIError(409, "REPAIR_UNAVAILABLE", "请选择已结束且有归档的批次")
+        job, rows = restore_job(task)
+        revision = repair_rows(job, rows, task, request)
+        task["_repair"] = set(revision["retry_indices"])
+        return self.start(job, rows, resume=task, revision=revision)
+
     def get(self, key: str) -> dict:
         task = self.store.get_task(key)
         if task["kind"] != "batch":
@@ -340,6 +379,10 @@ def restore_job(task: dict) -> tuple[BatchJob, list[BatchItem]]:
         if len(encode(snapshot).encode()) > MAX_SNAPSHOT + 8192 or not 1 <= len(snapshot["rows"]) <= MAX_ROWS:
             raise ValueError
         job = BatchJob.model_validate({**snapshot["request"], "project_id": task["project_id"]})
+        if job.seed is None or job.seed != task["random_seed"] or job.start_time is None:
+            raise ValueError
+        if "revision" in snapshot:
+            BatchRevision.model_validate(snapshot["revision"]).validate_indices(len(snapshot["rows"]))
         rows = []
         for value in snapshot["rows"]:
             if isinstance(value, dict) and value.get("scenario") is not None:
@@ -355,7 +398,7 @@ def restore_job(task: dict) -> tuple[BatchJob, list[BatchItem]]:
                 if item.packet_count:
                     raise ValueError
                 continue
-            if item.scenario.seed is None or item.scenario.start_time is None:
+            if item.scenario.seed is None or item.scenario.start_time is None or item.unresolved is not None:
                 raise ValueError
             actual = len(build_packets(item.scenario))
             if actual != item.packet_count:
@@ -382,18 +425,61 @@ def restore_job(task: dict) -> tuple[BatchJob, list[BatchItem]]:
                 raise ValueError
             if completed["packet_count"] != (row.packet_count if status == "success" else 0):
                 raise ValueError
-            if any(completed.get(field) != row.summary()[field] for field in ("seed", "protocol", "template_id")):
+            if any(completed.get(field) != row.summary()[field] for field in (
+                "seed", "protocol", "template_id", "template_version"
+            )):
                 raise ValueError
+            if (completed.get("wire_status") not in (None, "passed", "failed")
+                    or completed.get("semantic_status") not in (None, "passed", "failed", "partial")):
+                raise ValueError
+            if status == "success" and "failed" in (completed.get("wire_status"), completed.get("semantic_status")):
+                raise ValueError
+            if "issue" in completed:
+                issue = completed["issue"]
+                if (not isinstance(issue, dict) or any(not isinstance(issue.get(k), str)
+                        for k in ("field", "message", "suggestion"))
+                        or (issue.get("packet") is not None and type(issue["packet"]) is not int)):
+                    raise ValueError
         if "zip" in task.get("files", {}):
             if len(items) != len(rows) or any(task[k] != value for k, value in _progress(items).items()):
                 raise ValueError
             if task['status'] != 'cancelled':
-                status = 'success' if not task['failed_count'] else ('partial' if task['succeeded'] else 'failed')
-                if status != task['status'] or (status == 'success' and task['succeeded'] != len(rows)):
+                status = 'success' if task['succeeded'] == len(rows) else ('partial' if task['succeeded'] else 'failed')
+                if status != task['status']:
                     raise ValueError
         return job, rows
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise APIError(422, "INVALID_SNAPSHOT", "任务快照不完整或超过当前限制") from exc
+
+
+@contextmanager
+def _reuse_archive(store: Store, source: dict):
+    """Imported tasks only have their ZIP. Open it once per repair, not once per row."""
+    archive = None
+    try:
+        if source.get("_repair"):
+            try:
+                archive = ZipFile(store.download_path(source, "zip"))
+                if json.loads(archive.read("manifest.json"))["items"] != source["items"]:
+                    raise ValueError
+            except (APIError, OSError, BadZipFile, KeyError, TypeError, ValueError):
+                if archive:
+                    archive.close()
+                archive = None
+        yield archive
+    finally:
+        if archive:
+            archive.close()
+
+
+def _verified_member(archive: ZipFile, item: dict) -> bytes:
+    member = archive.getinfo(item["file"])
+    if not 24 <= member.file_size <= MAX_CAPTURE_SIZE:
+        raise ValueError
+    data = archive.read(member)
+    if item.get("sha256") and hashlib.sha256(data).hexdigest() != item["sha256"]:
+        raise ValueError
+    return data
 
 
 def _read_capture(store: Store, task: dict, index: int) -> tuple[bytes, SessionSpec]:
@@ -409,13 +495,7 @@ def _read_capture(store: Store, task: dict, index: int) -> tuple[bytes, SessionS
             manifest = json.loads(archive.read("manifest.json"))
             if manifest["items"][index - 1] != item:
                 raise ValueError
-            member = archive.getinfo(item["file"])
-            if not 24 <= member.file_size <= MAX_CAPTURE_SIZE:
-                raise ValueError
-            data = archive.read(member)
-            if item.get("sha256") and hashlib.sha256(data).hexdigest() != item["sha256"]:
-                raise ValueError
-            return data, spec
+            return _verified_member(archive, item), spec
     except (BadZipFile, ValueError, KeyError, IndexError, TypeError) as exc:
         raise APIError(409, "BATCH_ARCHIVE_INVALID", "无法读取批量制品，清单或文件已损坏") from exc
 
@@ -424,6 +504,7 @@ def register_batches(app: FastAPI, store: Store):
     queue = BatchQueue(store)
     app.state.batch_queue = queue
     preview_slots = threading.BoundedSemaphore(2)
+    preflights = Preflights(store)
 
     @app.post("/api/batches/preview")
     def preview_batch(job: BatchJob):
@@ -431,12 +512,27 @@ def register_batches(app: FastAPI, store: Store):
             rows = prepare(job, store)
         return {"total": len(rows), "valid": sum(not row.error for row in rows),
                 "packet_count": sum(row.packet_count for row in rows), "seed": job.seed,
-                "start_time": job.start_time, "items": [row.summary() for row in rows]}
+                "start_time": job.start_time, "items": preview_items(job, rows), "fingerprint": fingerprint(job, rows)}
+
+    @app.post("/api/batches/preflight", status_code=202)
+    def preflight(job: PreflightRequest, expected: str | None = Query(None, alias="fingerprint")):
+        return preflights.start(job, expected)
+
+    @app.get("/api/batches/preflight/{check_id}")
+    def preflight_state(check_id: str):
+        return preflights.get(check_id)
+
+    @app.post("/api/batches/preflight/{check_id}/cancel")
+    def cancel_preflight(check_id: str):
+        return preflights.get(check_id, cancel=True)
 
     @app.post("/api/batches", status_code=202)
-    def create_batch(job: BatchJob):
+    def create_batch(job: BatchJob, expected: str | None = Query(None, alias="fingerprint")):
         with preview_slots:
-            return queue.start(job, prepare(job, store))
+            rows = prepare(job, store)
+            if expected is not None:
+                fingerprint(job, rows, expected)
+            return queue.start(job, rows)
 
     @app.get("/api/batches/{task_id}")
     def batch(task_id: str):
@@ -463,8 +559,17 @@ def register_batches(app: FastAPI, store: Store):
             "Content-Disposition": f'attachment; filename="case-{task_id[:8]}-{index:05d}.pcap"',
         })
 
+    @app.post("/api/batches/{task_id}/repair", status_code=202)
+    def repair_batch(task_id: str, request: BatchRepair):
+        with preview_slots:
+            return queue.repair(task_id, request)
+
     @app.post("/api/batches/{task_id}/{action}")
     def control(task_id: str, action: Literal["pause", "resume", "cancel", "retry"]):
         return queue.action(task_id, action)
 
-    return queue.shutdown
+    def shutdown():
+        preflights.shutdown()
+        queue.shutdown()
+
+    return shutdown

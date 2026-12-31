@@ -51,6 +51,7 @@ export default function SaveTemplate({ projectId, name, scenario, existing, clos
       }}
     >
       <form className="stack" onSubmit={submit}>
+        <p className="scope-note">模板按明文保存在本机。请先检查请求头、正文和逐包载荷中的敏感信息。</p>
         <TextField label="模板名称" value={title} change={setTitle} required maxLength={120} />
         <div className="form-grid">
           <TextField label="分类" value={category} change={setCategory} required maxLength={120} />

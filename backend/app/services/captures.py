@@ -18,6 +18,7 @@ from pcap_validation import report_markdown, validate_pcap
 from ..schemas import Scenario, merge_session
 from ..store import APIError, Store, atomic_bytes, public_task
 from .reports import write_report
+from .previews import PreviewCache
 
 SOURCE_NAMES = {"source.pcap", "source.pcapng"}
 
@@ -114,13 +115,28 @@ def safe_filename(name: str, task_id: str) -> str:
     return f"{stem}-{task_id[:8]}.pcap"
 
 
-def preview(store: Store, request: Scenario) -> dict:
+def preview(store: Store, request: Scenario, *, cache: PreviewCache | None = None) -> dict:
     spec = resolve_scenario(store, request)
     packets = build_packets(spec)
     with tempfile.TemporaryDirectory(dir=store.root) as temp:
         path = Path(temp) / "preview.pcap"
         write_pcap(path, packets)
-        report = validate_pcap(path, expected=spec, use_tshark=request.tshark)
+        if cache is None:
+            report = validate_pcap(path, expected=spec, use_tshark=request.tshark)
+        else:
+            raw: list[bytes] = []
+            report = validate_pcap(path, expected=spec, use_tshark=request.tshark,
+                                   include_dump=False, capture_frames=raw)
+            rows = report.pop("packets")
+            # A delete during validation must not repopulate the project's cache.
+            with store.file_lock:
+                store.get_project(request.project_id)
+                token = cache.save(request.project_id, rows, raw)
+            return {
+                "preview_id": token, "packet_count": report["packet_count"], "report": report,
+                "packets": [{k: v for k, v in p.items() if k != "layers"} for p in rows],
+                "scenario": {"seed": spec.seed, "start_time": spec.start_time},
+            }
     return {
         "packet_count": report["packet_count"], "packets": report.pop("packets"),
         "report": report, "scenario": spec.model_dump(mode="json"),
@@ -146,6 +162,7 @@ def _publish(store: Store, task: dict, path: Path, report: dict) -> dict:
         publish["classic"] = "converted.pcap"
     packets = report.pop("packets")
     passed = report["passed"] and report["packet_count"] > 0 and not report["counts"]["failed"]
+    sensitive = set(task.get("sensitive_categories", [])) | set(report.get("sensitive_categories", []))
     protocol = task["protocol"]
     if task["kind"] == "validate":
         protocols = {str(packet["protocol"]).lower() for packet in packets}
@@ -159,6 +176,8 @@ def _publish(store: Store, task: dict, path: Path, report: dict) -> dict:
     result = store.update_task(
         task_id, publish=publish, status="success" if passed else "failed", report=report, packets=packets,
         packet_count=report["packet_count"], protocol=protocol, validation_status=report["status"],
+        wire_status=report["wire_status"], semantic_status=report["semantic_status"],
+        sensitive_categories=sorted(sensitive),
         filename=path.name if path.exists() else None,
         error_code=None if passed else "VALIDATION_FAILED",
         error_message=None if passed else "PCAP 验证未通过，请查看检查项",

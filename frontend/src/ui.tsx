@@ -8,6 +8,7 @@ import {
   Download,
   LoaderCircle,
   RotateCw,
+  ShieldCheck,
   TriangleAlert,
   X,
 } from 'lucide-react'
@@ -162,22 +163,73 @@ const fileLabels: Record<string, string> = {
 }
 export function Downloads({ task }: { task: Task }) {
   return (
-    <div className="row">
-      {Object.entries(fileLabels).map(
-        ([key, label]) =>
-          task.downloads[key] && (
-            <SafeDownload
-              key={task.downloads[key]}
-              className={'btn small ' + (key === 'pcap' || key === 'zip' ? 'primary' : '')}
-              href={task.downloads[key]}
-              filename={task.artifacts?.[key]?.filename}
-            >
-              <Download />
-              {key === 'pcap' && task.filename?.endsWith('.pcapng') ? 'PCAPNG 原件' : label}
-            </SafeDownload>
-          ),
+    <>
+      <div className="row">
+        {Object.entries(fileLabels).map(
+          ([key, label]) =>
+            task.downloads[key] && (
+              <SafeDownload
+                key={task.downloads[key]}
+                className={'btn small ' + (key === 'pcap' || key === 'zip' ? 'primary' : '')}
+                href={task.downloads[key]}
+                filename={task.artifacts?.[key]?.filename}
+              >
+                <Download />
+                {key === 'pcap' && task.filename?.endsWith('.pcapng') ? 'PCAPNG 原件' : label}
+              </SafeDownload>
+            ),
+        )}
+        {task.downloads.report && <ShareSummary path={'/tasks/' + task.id} />}
+      </div>
+      {!!task.sensitive_categories?.length && (
+        <p className="scope-note sensitive-notice">
+          可能含有{task.sensitive_categories.join('、')}
+          。原始文件、配置和完整报告可能保留明文，分享时请选「分享摘要」。
+        </p>
       )}
-    </div>
+    </>
+  )
+}
+
+export function ShareSummary({ path }: { path: string }) {
+  const [show, setShow] = useState(false)
+  return (
+    <>
+      <button type="button" className="btn small" onClick={() => setShow(true)}>
+        <ShieldCheck />
+        分享摘要
+      </button>
+      {show && (
+        <Modal title="分享摘要" close={() => setShow(false)}>
+          <div className="stack">
+            <p>
+              仅导出任务和协议统计、检查范围及敏感类别。单个报文任务还列出最多 100
+              条检查记录的包号、规则分类和状态。
+            </p>
+            <p className="scope-note">
+              不包含
+              PCAP、任务名、地址、正文、配置、日志和原始字段值。摘要无法还原项目。下载前请确认统计信息也适合分享。
+            </p>
+            <div className="row end">
+              <SafeDownload
+                className="btn small"
+                href={path + '/share?format=json'}
+                filename="studio-summary.json"
+              >
+                下载摘要 JSON
+              </SafeDownload>
+              <SafeDownload
+                className="btn small primary"
+                href={path + '/share?format=md'}
+                filename="studio-summary.md"
+              >
+                下载摘要 Markdown
+              </SafeDownload>
+            </div>
+          </div>
+        </Modal>
+      )}
+    </>
   )
 }
 

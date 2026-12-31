@@ -10,6 +10,29 @@ python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 
 默认数据目录为 `backend/data`，可在启动前设置环境变量 `TXT2PCAP_DATA`。一个数据目录使用一个 Uvicorn 工作进程。SQLite 保存任务与项目，文件位于 `artifacts/<task_id>/`。服务重启时，仍在运行的任务会转为 `failed` 并记录 `INTERRUPTED`，批量任务可从冻结的配置重试。由于配置、HTTP 头、原始包、上传源文件和导出归档会保留输入明文，建议使用演示数据。
 
+## 1.4.0 接口补充
+
+以下路径均位于 /api 下。既有同步生成、上传和完整预览保持兼容。
+
+| 请求 | 输入与语义 |
+|---|---|
+| POST /preview?compact=true | 同原预览请求。scenario 仅含已解析的 seed 和 start_time。与发出预览时的场景合并后再生成。返回 preview_id、packets 摘要及 report，仍执行写盘回读 |
+| GET /preview/{preview_id}/packets/{index} | 包号从 1 开始。返回同一次回读中的字段、HEX 与 ASCII，过期或被回收时返回 410 PREVIEW_EXPIRED，重建预览即可。缓存仅在当前服务内存中，5 分钟过期，至多 12 份，预算 24 MiB |
+| GET /analysis | 必填 left，选填 right、project_id（默认 default）。值为已有单文件任务 ID。多连接使用从 1 开始的 left_flow 与 right_flow，翻页使用 left_page 与 right_page。每方向 64 KiB。返回 left、right 和 comparison。file_equal 对照文件 SHA-256，stream_equal 对照所选会话各方向的完整内容，无法判断时为 null。含原始明文，禁止当作分享摘要 |
+| GET /tasks/{id}/share 或 /projects/{id}/share | format 取 md 或 json，默认 md。按允许列表生成统计。单文件任务最多附带报告中前 100 条非通过记录的规则分类、状态与包号。未知字段值替换为 unknown，不包含原始抓包、地址、名称、输入、自由文本或日志 |
+| POST /batches/preview | 快速校验与构造，返回有效行、原始记录、解析的 seed、start_time 和 fingerprint。edits 用从 1 开始的逻辑序号替换整行输入，原始行号保留 |
+| POST /batches/preflight | 提交和预览相同的请求体，回填 seed 与 start_time。可加 indices 数组选行，省略则检查全部。建议以查询参数 fingerprint 绑定预览。返回 HTTP 202 及预检 id |
+| GET /batches/preflight/{id} | 轮询 running、cancelling、completed、cancelled、failed。逐行给出包号、字段、建议和检查范围。失败时核对 code、message。内存结果保留约 10 分钟，最多保留 16 份已完成记录。并行预检最多 2 份 |
+| POST /batches/preflight/{id}/cancel | 请求在行之间停止，临时文件会清除。预检不发布 PCAP，也不写任务历史 |
+| POST /batches?fingerprint=… | 正式制作再次检查配置、模板和解析后的输入。已变化时返回 409 STALE_PREVIEW，预检后台执行时会在结果里报告相同错误码。正式制作仍需独立回读 |
+| POST /batches/{id}/repair | 传 edits 对失败行打字段补丁，include_skipped=true 时包含跳过行。例见下方。创建新的子批次，保留原始序号、可用的时间和种子、模板版本。成功文件只有摘要和回读均通过才复用。完整重跑仍用 /retry |
+
+~~~json
+{"edits":{"2":{"overrides":[]},"3":{"ttl":55}},"include_skipped":false}
+~~~
+
+任务及清单的 wire_status 和 semantic_status 分别表示结构与语义。partial 表示未完成全部语义检查。未知值不计为通过。sensitive_categories 是本地识别出的可能敏感类别，不包含匹配值。修订清单 revision 记录原任务 ID、重试和修改的原记录序号。原始模板已失效时需在修订中明确提交 template_id 为 null 和所需场景字段。
+
 ## 第一次生成
 
 在仓库根目录安装依赖并启动服务后，可直接运行以下 Python 示例。它使用 POST 模板生成含中文正文的 HTTP 会话，下载实际 PCAP、JSON 配置和验证报告，再用 Scapy 打开文件。

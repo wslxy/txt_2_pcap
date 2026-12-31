@@ -1,0 +1,133 @@
+.batch-record {
+  min-height: 150px;
+  max-height: 48vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.batch-original {
+  max-height: 25vh;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}
+.batch-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.batch-review-actions .check-row {
+  margin-right: auto;
+}
+.batch-coverage {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 14px;
+}
+.batch-table .batch-coverage {
+  display: grid;
+  line-height: 1.35;
+}
+.batch-table .batch-issue {
+  display: block;
+  font-size: 13px;
+  max-width: 36em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.batch-table .batch-message {
+  min-width: 160px;
+  max-width: 30em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.batch-table td.batch-action {
+  min-width: 84px;
+}
+.batch-review-actions progress {
+  accent-color: #13844c;
+  max-width: 100%;
+}
+@media (max-width: 860px) {
+  .batch-table table,
+  .batch-table tbody {
+    display: block;
+  }
+  .batch-table thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .batch-table tbody tr {
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+    grid-template-areas: 'select line state action' 'protocol seed seed count' 'scope scope scope scope' 'message message message message';
+    gap: 6px 10px;
+    padding: 10px 4px;
+    border-bottom: 1px solid var(--line);
+    align-items: center;
+  }
+  .batch-table tbody tr td {
+    padding: 0;
+    border: none;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+  }
+  .batch-table .batch-select {
+    grid-area: select;
+  }
+  .batch-table .batch-line {
+    grid-area: line;
+    font-weight: 650;
+  }
+  .batch-table .batch-line::before {
+    content: '输入行 ';
+  }
+  .batch-table .batch-state {
+    grid-area: state;
+  }
+  .batch-table .batch-action {
+    grid-area: action;
+  }
+  .batch-table .batch-action .link {
+    min-height: 32px;
+    padding-inline: 6px;
+  }
+  .batch-table .batch-proto {
+    grid-area: protocol;
+  }
+  .batch-table .batch-seed {
+    grid-area: seed;
+    color: var(--muted);
+  }
+  .batch-table .batch-seed::before {
+    content: '种子 ';
+  }
+  .batch-table .batch-count {
+    grid-area: count;
+  }
+  .batch-table .batch-count::after {
+    content: ' 包';
+  }
+  .batch-table .batch-scope {
+    grid-area: scope;
+    color: var(--muted);
+  }
+  .batch-table .batch-coverage {
+    display: flex;
+    font-size: 13px;
+  }
+  .batch-table .batch-message {
+    grid-area: message;
+  }
+  .batch-table .batch-message .link {
+    white-space: normal;
+    text-align: left;
+    max-width: 100%;
+  }
+}

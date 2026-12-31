@@ -1,0 +1,3 @@
+{"protocol":"http","host":"example.test","ttl":64}
+{"protocol":"http","host":"example.test","overrides":[{"index":5,"ack":17}]}
+{"protocol":"http","host":"example.test","ttl":500}

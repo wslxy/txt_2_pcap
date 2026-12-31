@@ -26,6 +26,7 @@ from scapy.packet import Packet
 from scapy.utils import checksum
 
 from capture_formats import MAX_CAPTURE_SIZE, PCAPNG, ng_records
+from capture_privacy import sensitive_categories
 from ipv4_reassembly import Fragments
 from tshark_fields import FIELDS, compare_fields
 from packet_engine import MASK32, MAX_PACKETS, SessionSpec, build_packets, parse_host
@@ -107,6 +108,7 @@ class ValidationReport(TypedDict):
     scope_warnings: list[str]
     external_mismatches: list[dict]
     capture_summary: dict
+    sensitive_categories: list[str]
 
 
 class _Checks:
@@ -118,6 +120,7 @@ class _Checks:
         self.format = "pcap"
         self.linktype = 1
         self.unchecked = set()
+        self.sensitive: set[str] = set()
         self.wire_failures = 0
         self.success = set()
         self.statuses = {}
@@ -257,8 +260,12 @@ def _records(path: Path, checks: _Checks):
             yield number, stamp / scale, frame, metadata
 
 
+def packet_dump(raw: bytes) -> dict[str, str]:
+    return {"hex": raw.hex(" "), "ascii": "".join(chr(b) if 32 <= b <= 126 else "." for b in raw)}
+
+
 def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet,
-             loopback: dict | None = None) -> dict:
+             loopback: dict | None = None, *, include_dump: bool = True) -> dict:
     if loopback is not None:
         layers = {"Loopback": loopback}
         outer = frame
@@ -276,10 +283,11 @@ def _summary(index: int, stamp: float, initial: float, raw: bytes, frame: Packet
         "index": index, "time": stamp, "relative_time": round(stamp - initial, 9),
         "src": frame.src, "dst": frame.dst, "sport": None, "dport": None, "direction": "c2s",
         "protocol": "Ethernet", "flags": "", "seq": None, "ack": None,
-        "length": len(raw), "payload_length": 0, "hex": raw.hex(" "),
-        "ascii": "".join(chr(b) if 32 <= b <= 126 else "." for b in raw),
+        "length": len(raw), "payload_length": 0,
         "layers": layers, "status": "passed",
     }
+    if include_dump:
+        row.update(packet_dump(raw))
     if isinstance(outer, ARP):
         # Unrecognised ARP address sizes are returned as bytes by Scapy.
         arp = {key: str(getattr(outer, key)) for key in ("psrc", "pdst", "hwsrc", "hwdst")}
@@ -709,6 +717,8 @@ class _Connection:
             checks.check(last["index"], "tcp.rst", "RST", last["flags"], "检查复位位置", valid="R" in last["flags"])
         request, response = (_reassemble(segments, start, checks)
                              for segments, start in zip(self.segments, self.first_seq))
+        for content in (request, response):
+            checks.sensitive.update(sensitive_categories(content))
         application = expected.protocol if expected else None
         if expected and application == "mqtt":
             # The length field uses MQTT's variable-byte encoding.
@@ -1159,6 +1169,7 @@ def _http(checks: _Checks, number: int, data: bytes, response: bool, head: bool)
 
 
 def _verify_udp(row: dict, payload: bytes, expected: SessionSpec | None, checks: _Checks, dns_ids: dict) -> None:
+    checks.sensitive.update(sensitive_categories(payload))
     number = row["index"]
     reverse = row["direction"] == "s2c"
     if expected:
@@ -1193,6 +1204,7 @@ def _verify_udp(row: dict, payload: bytes, expected: SessionSpec | None, checks:
 
 
 def _verify_echo(row: dict, payload: bytes, echoes: dict, expected: SessionSpec | None, checks: _Checks) -> None:
+    checks.sensitive.update(sensitive_categories(payload))
     icmp = row["layers"]["ICMP"]
     if "id" not in icmp:
         return
@@ -1415,7 +1427,8 @@ def _capture_summary(rows: list[dict], checks: _Checks, spec: SessionSpec | None
     }
 
 
-def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_tshark: bool = False) -> ValidationReport:
+def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_tshark: bool = False,
+                  include_dump: bool = True, capture_frames: list[bytes] | None = None) -> ValidationReport:
     """Validate on-disk bytes, returning a JSON-serializable report even for broken files."""
     path = Path(path)
     checks = _Checks()
@@ -1430,7 +1443,8 @@ def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_
             try:
                 loopback = metadata if checks.linktype in (0, 108) else None
                 frame = _decode_frame(raw, loopback)
-                row = _summary(number, stamp, rows[0]["time"] if rows else stamp, raw, frame, loopback)
+                row = _summary(number, stamp, rows[0]["time"] if rows else stamp, raw, frame, loopback,
+                               include_dump=include_dump)
                 if checks.format == "pcapng":
                     row["layers"]["PCAPNG"] = metadata
                 if number in checks.timestamps_ns:
@@ -1458,7 +1472,8 @@ def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_
                 elif payload is not None and "ICMP" in row["layers"]:
                     _verify_echo(row, payload, echoes, expected, checks)
                 rows.append(row)
-                raw_frames.append(raw)
+                if expected or capture_frames is not None:
+                    raw_frames.append(raw)
             except (ValueError, TypeError, AttributeError, IndexError, KeyError, struct.error,
                     RecursionError, Scapy_Exception, OverflowError, OSError) as exc:
                 checks.add("failed", number, "record.decode", "可解析", type(exc).__name__,
@@ -1472,6 +1487,8 @@ def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_
     checks.check(None, "pcap.packet_count", "> 0", len(rows), "选择包含以太网或回环帧的文件", valid=bool(rows))
     if expected and rows:
         _verify_expected(raw_frames, rows, expected, checks)
+    if capture_frames is not None:
+        capture_frames.extend(raw_frames)
     external = _external(path, use_tshark, checks, rows)
     for row in rows:
         row["status"] = checks.statuses.get(row["index"], "passed")
@@ -1500,6 +1517,7 @@ def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_
         "semantic_status": "failed" if not passed else ("partial" if partial else "passed"),
         "status": status, "passed": passed, "counts": checks.counts, "packet_count": len(rows),
         "capture_summary": _capture_summary(rows, checks, expected),
+        "sensitive_categories": sorted(checks.sensitive),
         "packets": rows, "checks": checks.rows, "tshark": external, "scope_warnings": scope_warnings,
         "external_mismatches": external.get("external_mismatches", []),
     }

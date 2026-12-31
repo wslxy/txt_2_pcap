@@ -6,6 +6,7 @@ import {
   ClipboardList,
   Files,
   Folder,
+  GitCompareArrows,
   House,
   Layers,
   Menu,
@@ -21,6 +22,7 @@ import AppErrorBoundary from './AppErrorBoundary'
 import { safeGet, safeSet } from './storage'
 
 const Builder = lazy(() => import('./Builder'))
+const Analysis = lazy(() => import('./Analysis'))
 const Templates = lazy(() => import('./Templates'))
 const Batch = lazy(() => import('./Batch'))
 const Validate = lazy(() => import('./Validate'))
@@ -34,6 +36,7 @@ const links = [
   ['/templates', '模板中心', Layers],
   ['/batch', '批量制作', Files],
   ['/validate', 'PCAP 验证', ShieldCheck],
+  ['/analysis', '会话与对比', GitCompareArrows],
   ['/tasks', '任务中心', ClipboardList],
   ['/projects', '项目管理', Folder],
   ['/knowledge', '网络知识库', BookOpen],
@@ -81,6 +84,7 @@ export default function App() {
     setSelected(id)
     setExpanded(false)
     if (location.pathname.startsWith('/tasks/')) navigate('/tasks')
+    else if (location.pathname === '/analysis') navigate('/analysis', { replace: true })
     else if (location.pathname.startsWith('/batch/')) navigate('/batch')
     else if (location.pathname === '/builder') navigate('/builder', { replace: true, state: null })
   }
@@ -190,7 +194,11 @@ export default function App() {
             projects.refetch()
           }}
         >
-          <span className={online ? 'online' : health.isError || readiness.isError || projects.isError ? 'offline' : ''} />
+          <span
+            className={
+              online ? 'online' : health.isError || readiness.isError || projects.isError ? 'offline' : ''
+            }
+          />
           {state}
         </button>
       </aside>
@@ -198,8 +206,12 @@ export default function App() {
         {lowDisk && (
           <div className="scope-note row disk-warning" role="alert">
             <span>磁盘空间不足，已暂停接收新任务。请先导出需要保留的项目，再清理历史。</span>
-            <Link className="link" to="/projects">导出项目</Link>
-            <Link className="link" to="/tasks">前往任务中心</Link>
+            <Link className="link" to="/projects">
+              导出项目
+            </Link>
+            <Link className="link" to="/tasks">
+              前往任务中心
+            </Link>
             <button className="btn small" disabled={readiness.isFetching} onClick={() => readiness.refetch()}>
               重新检查空间
             </button>
@@ -225,6 +237,7 @@ export default function App() {
               <Route path="/templates" element={<Templates projectId={projectId} />} />
               <Route path="/batch/:id?" element={<Batch projectId={projectId} />} />
               <Route path="/validate" element={<Validate projectId={projectId} />} />
+              <Route path="/analysis" element={<Analysis projectId={projectId} />} />
               <Route path="/tasks" element={<TaskList projectId={projectId} />} />
               <Route
                 path="/tasks/:id"

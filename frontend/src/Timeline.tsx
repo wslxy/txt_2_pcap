@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { request } from './api'
+import { ApiError, request } from './api'
 import {
   ArrowLeft,
   ArrowRight,
@@ -16,7 +16,7 @@ import {
   Network,
   Pencil,
 } from 'lucide-react'
-import { valueText, type Packet, type Report } from './model'
+import { statusNames, valueText, type Packet, type Report } from './model'
 import ReportView from './ReportView'
 import { Failure, Loading, Status, Tabs } from './ui'
 
@@ -105,7 +105,11 @@ function LayersView({ packet }: { packet: Packet }) {
   return (
     <div className="layer-stack">
       {Object.entries(packet.layers).map(([layer, fields]) => {
-        const Icon = ['Ethernet', 'Loopback'].includes(layer) ? Network : layer === 'TCP' || layer === 'UDP' ? Layers : File
+        const Icon = ['Ethernet', 'Loopback'].includes(layer)
+          ? Network
+          : layer === 'TCP' || layer === 'UDP'
+            ? Layers
+            : File
         return (
           <details key={layer} className="disclosure">
             <summary>
@@ -133,7 +137,7 @@ function LayersView({ packet }: { packet: Packet }) {
         )
       })}
       <div className="packet-foot muted">
-          #{packet.index}　Unix 时间 {unixTime(packet)}　载荷 {packet.payload_length} 字节
+        #{packet.index}　Unix 时间 {unixTime(packet)}　载荷 {packet.payload_length} 字节
       </div>
     </div>
   )
@@ -156,44 +160,102 @@ function HexView({ packet }: { packet: Packet }) {
 
 interface Props {
   taskId?: string
+  previewId?: string
+  refreshPreview?: () => void
+  initialPacket?: number
   packets: Packet[]
   report: Report
   edit?: (packet: Packet) => void
   showReport?: boolean
 }
-export default function Timeline({ taskId, packets, report, edit, showReport = false }: Props) {
-  const [tab, setTab] = useState(showReport || !report.passed || !packets.length ? '验证结果' : '协议字段')
+const noFilters = { keyword: '', protocol: '', direction: '', status: '', port: '', flag: '', payload: false }
+
+export default function Timeline({
+  taskId,
+  previewId,
+  refreshPreview,
+  initialPacket,
+  packets,
+  report,
+  edit,
+  showReport = false,
+}: Props) {
+  const [tab, setTab] = useState(
+    !initialPacket && (showReport || !report.passed || !packets.length) ? '验证结果' : '协议字段',
+  )
   const [selected, setSelected] = useState(
-    () => packets.find((p) => p.protocol === 'HTTP')?.index ?? packets[0]?.index,
+    () => initialPacket ?? packets.find((p) => p.protocol === 'HTTP')?.index ?? packets[0]?.index,
   )
   const [wide, setWide] = useState(false)
   const [expanded, setExpanded] = useState(false)
-  const [query, setQuery] = useState('')
+  const [filters, setFilters] = useState(noFilters)
   const [filtering, setFiltering] = useState(false)
-  const [page, setPage] = useState(0)
+  const [page, setPage] = useState(() => Math.floor(((initialPacket || 1) - 1) / 100))
+  const table = useRef<HTMLDivElement>(null)
+  const protocols = useMemo(() => [...new Set(packets.map((p) => p.protocol))].sort(), [packets])
+  const unchecked = useMemo(
+    () => new Set(report.checks.filter((c) => c.status === 'skipped' && c.packet).map((c) => c.packet)),
+    [report],
+  )
+  function changeFilters(value: Partial<typeof noFilters>) {
+    setFilters((current) => ({ ...current, ...value }))
+    setPage(0)
+  }
   const matches = useMemo(() => {
-    const keyword = query.trim().toLowerCase()
-    if (!keyword) return packets
-    return packets.filter((p) =>
-      ['#' + p.index, p.src, p.dst, p.sport, p.dport, p.protocol, p.flags, p.status]
+    const { protocol, direction, status, port, flag, payload } = filters
+    const words = filters.keyword.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (!filtering) return packets
+    return packets.filter((p) => {
+      if (protocol && p.protocol !== protocol) return false
+      if (direction && p.direction !== direction) return false
+      if (status && (status === 'skipped' ? !unchecked.has(p.index) : p.status !== status)) return false
+      if (payload && !p.payload_length) return false
+      if (flag && !p.flags.includes(flag)) return false
+      if (port && p.sport !== Number(port) && p.dport !== Number(port)) return false
+      if (!words.length) return true
+      const text = [
+        p.index,
+        p.src,
+        p.dst,
+        p.sport,
+        p.dport,
+        p.protocol,
+        p.flags,
+        p.status,
+        p.seq,
+        p.ack,
+        statusNames[p.status],
+        ...Array.from(p.flags, (bit) => flags[bit]),
+      ]
         .join(' ')
         .toLowerCase()
-        .includes(keyword),
-    )
-  }, [query, packets])
+      return words.every((word) => (word.startsWith('#') ? word === '#' + p.index : text.includes(word)))
+    })
+  }, [filters, packets, unchecked, filtering])
   const currentPage = Math.min(Math.max(0, Math.ceil(matches.length / 100) - 1), page)
   const rows = matches.slice(currentPage * 100, currentPage * 100 + 100)
   const selectedPacket = rows.find((p) => p.index === selected) || rows[0]
   const index = selectedPacket?.index
+  const remote = taskId ? '/tasks/' + taskId : previewId ? '/preview/' + previewId : ''
+  useEffect(() => {
+    const container = table.current
+    if (!container) return
+    const row = container.querySelector<HTMLElement>('tr.selected')
+    if (!row) return
+    const top = row.getBoundingClientRect().top - container.getBoundingClientRect().top
+    if (top < 40 || top + row.offsetHeight > container.clientHeight)
+      container.scrollTop += top - container.clientHeight / 2
+  }, [index, currentPage, filtering])
   const detail = useQuery({
-    queryKey: ['packet', taskId, index],
-    enabled: !!taskId && !!index && tab !== '验证结果',
-    queryFn: ({ signal }) => request<Packet>('/tasks/' + taskId + '/packets/' + index, { signal }),
-    gcTime: 30000,
+    queryKey: previewId && !taskId ? ['previewPacket', previewId, index] : ['packet', taskId, index],
+    enabled: !!remote && !!index && tab !== '验证结果',
+    queryFn: ({ signal }) => request<Packet>(remote + '/packets/' + index, { signal }),
+    gcTime: taskId ? 30000 : 0,
   })
-  const packet = taskId ? detail.data : selectedPacket
+  const packet = remote ? detail.data : selectedPacket
+  const expired = detail.error instanceof ApiError && detail.error.code === 'PREVIEW_EXPIRED'
   function select(index: number) {
-    setQuery('')
+    setFilters(noFilters)
     setPage(Math.max(0, Math.floor(packets.findIndex((p) => p.index === index) / 100)))
     setSelected(index)
     setTab('协议字段')
@@ -229,7 +291,7 @@ export default function Timeline({ taskId, packets, report, edit, showReport = f
                 aria-pressed={filtering}
                 onClick={() => {
                   setFiltering(!filtering)
-                  setQuery('')
+                  setFilters(noFilters)
                   setPage(0)
                 }}
               >
@@ -247,21 +309,85 @@ export default function Timeline({ taskId, packets, report, edit, showReport = f
             </div>
           </div>
           {filtering && (
-            <div className="timeline-search">
+            <div className="timeline-search packet-filters">
               <input
                 type="search"
                 autoFocus
                 aria-label="筛选数据包"
-                placeholder="按地址、端口、协议、包号或 Flags 筛选"
-                value={query}
-                onChange={(e) => {
-                  setQuery(e.target.value)
-                  setPage(0)
-                }}
+                placeholder="地址、#包号、Seq、Ack 或 SYN，空格组合"
+                value={filters.keyword}
+                onChange={(e) => changeFilters({ keyword: e.target.value })}
               />
+              <select
+                aria-label="按包协议筛选"
+                value={filters.protocol}
+                onChange={(e) => changeFilters({ protocol: e.target.value })}
+              >
+                <option value="">全部协议</option>
+                {protocols.map((v) => (
+                  <option key={v}>{v}</option>
+                ))}
+              </select>
+              <select
+                aria-label="按通信方向筛选"
+                value={filters.direction}
+                onChange={(e) => changeFilters({ direction: e.target.value })}
+              >
+                <option value="">双向</option>
+                <option value="c2s">客户端 → 服务端</option>
+                <option value="s2c">服务端 → 客户端</option>
+              </select>
+              <select
+                aria-label="按包状态筛选"
+                value={filters.status}
+                onChange={(e) => changeFilters({ status: e.target.value })}
+              >
+                <option value="">全部状态</option>
+                <option value="failed">失败</option>
+                <option value="warning">警告</option>
+                <option value="skipped">有未检查项</option>
+                <option value="passed">通过</option>
+              </select>
+              <input
+                type="number"
+                min="0"
+                max="65535"
+                placeholder="任一端口"
+                aria-label="精确端口"
+                value={filters.port}
+                onChange={(e) => changeFilters({ port: e.target.value })}
+              />
+              <select
+                aria-label="按 TCP 标志筛选"
+                value={filters.flag}
+                onChange={(e) => changeFilters({ flag: e.target.value })}
+              >
+                <option value="">TCP 标志</option>
+                {Object.entries(flags).map(([bit, label]) => (
+                  <option key={bit} value={bit}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={filters.payload}
+                  onChange={(e) => changeFilters({ payload: e.target.checked })}
+                />
+                仅有载荷
+              </label>
+              <div className="row">
+                <span className="muted" aria-live="polite">
+                  匹配 {matches.length} / {packets.length} 包
+                </span>
+                <button type="button" className="link" onClick={() => changeFilters(noFilters)}>
+                  清空筛选
+                </button>
+              </div>
             </div>
           )}
-          <div className="timeline-table table-wrap">
+          <div className="timeline-table table-wrap" ref={table}>
             <table>
               <caption className="sr-only">{packets.length} 个数据包的协议时间线</caption>
               <thead>
@@ -401,8 +527,10 @@ export default function Timeline({ taskId, packets, report, edit, showReport = f
             </button>
           )}
         </div>
-        {taskId && tab !== '验证结果' && detail.isFetching && !packet && <Loading />}
-        {taskId && tab !== '验证结果' && <Failure error={detail.error} retry={detail.refetch} />}
+        {remote && tab !== '验证结果' && detail.isFetching && !packet && <Loading />}
+        {remote && tab !== '验证结果' && (
+          <Failure error={detail.error} retry={expired ? refreshPreview : detail.refetch} />
+        )}
         {packet && tab === '协议字段' && <LayersView packet={packet} />}
         {packet && tab === 'HEX / ASCII' && <HexView packet={packet} />}
         {tab === '验证结果' && <ReportView report={report} packets={packets} select={select} />}

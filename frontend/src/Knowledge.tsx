@@ -622,7 +622,7 @@ export default function Knowledge() {
         <Link
           className="btn primary"
           to="/builder"
-          state={{ scenario: article.scenario || { protocol: 'http' }, name: article.title }}
+          state={{ fromKnowledge: true, scenario: article.scenario || { protocol: 'http' }, name: article.title }}
         >
           构造示例
           <ArrowRight />

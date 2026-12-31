@@ -10,17 +10,20 @@ import shutil
 import tempfile
 import zlib
 from pathlib import Path
+from typing import Literal
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from pydantic import BaseModel, Field
 
 from capture_formats import MAX_CAPTURE_SIZE, PCAPNG, classic_bytes
+from capture_privacy import sensitive_categories
 from pcap_validation import report_markdown, validate_pcap
 
 from ..schemas import Name, Project, TaskLog
 from ..store import ACTIVE, APIError, Store, atomic_bytes, encode, new_id, now, project_record
 from ..templates import custom_template, make_template
 from .captures import SOURCE_NAMES, generation_snapshot, read_upload, upload_matches
+from .batch_preflight import coverage
 from .reports import write_report
 
 MAX_ARCHIVE = 64 * 1024 * 1024
@@ -56,6 +59,8 @@ class ArchivedTask(BaseModel):
     file_keys: list[str] = Field(max_length=len(EXTENSIONS))
     source_file: str | None = None
     tshark: bool = False
+    wire_status: Literal["passed", "failed"] | None = None
+    semantic_status: Literal["passed", "failed", "partial"] | None = None
 
 
 def copy_project(store: Store, project_id: str) -> dict:
@@ -163,9 +168,12 @@ def _check_batch(task: dict, folder: Path) -> None:
             raise ValueError("批量任务缺少 ZIP")
         return
     manifest = json.loads((folder / task["files"]["manifest"]).read_bytes())
+    measured = coverage(task["items"])
     with ZipFile(folder / task["files"]["zip"]) as archive:
         _check_archive(archive)
         if (manifest != _json(archive, "manifest.json") or manifest["items"] != task["items"]
+                or manifest.get("revision") != task["input_snapshot"].get("revision")
+                or any(k in manifest and manifest[k] != value for k, value in measured.items())
                 or task["input_snapshot"] != _json(archive, "config.json")
                 or any(manifest.get(k) != task[k] for k in ("completed", "total", "succeeded", "failed_count", "packet_count"))
                 or task["status"] != manifest["status"] or len(task["items"]) != len(rows)):
@@ -192,6 +200,8 @@ def _check_batch(task: dict, folder: Path) -> None:
                 report = validate_pcap(capture, expected=row.scenario)
                 if not report["passed"] or report["packet_count"] != item["packet_count"]:
                     raise ValueError("导入的批量制品未通过重新校验")
+                if any(k in item and item[k] != report[k] for k in ("wire_status", "semantic_status")):
+                    raise ValueError("导入的批量校验范围与制品不一致")
         if seen != {path for path in archive.namelist() if path.startswith("success/") and not path.endswith("/")}:
             raise ValueError("成功文件与批量清单不匹配")
     task["filename"] = task["files"]["zip"]
@@ -231,6 +241,7 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
     if len(record.file_keys) != len(set(record.file_keys)):
         raise ValueError("归档制品名称重复")
     source_data = _archived_upload(archive, record)
+    task["sensitive_categories"] = sensitive_categories(encode(record.input_snapshot).encode())
     if record.kind == "validate" and record.random_seed is not None:
         raise ValueError("验证任务不应包含生成种子")
     expected = generation_snapshot(task) if record.kind == "generate" else None
@@ -251,6 +262,8 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
         atomic_bytes(folder / record.source_file, source_data)
     if record.kind == "batch":
         _check_batch(task, folder)
+        if task["items"]:
+            task.update(coverage(task["items"]))
     elif "pcap" in task["files"]:
         if record.kind == "generate" and record.status != "success":
             raise ValueError("失败的生成任务不得发布文件")
@@ -267,6 +280,8 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
         store.link_file(task, "report", "report.json")
         store.link_file(task, "markdown", "report.md")
         task.update(packet_count=report["packet_count"],
+                    wire_status=report["wire_status"], semantic_status=report["semantic_status"],
+                    sensitive_categories=sorted(set(task["sensitive_categories"]) | set(report["sensitive_categories"])),
                     validation_status=report["status"], filename=path.name)
     elif record.status == "success":
         raise ValueError("成功任务缺少 PCAP 文件")

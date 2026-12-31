@@ -227,6 +227,7 @@ export interface CaptureSummary {
   notes: string[]
 }
 export interface Report {
+  sensitive_categories?: string[]
   format?: 'pcap' | 'pcapng'
   wire_status?: 'passed' | 'failed'
   semantic_status?: 'passed' | 'failed' | 'partial'
@@ -241,6 +242,7 @@ export interface Report {
   external_mismatches?: Array<{ packet: number; field: string; expected: unknown; actual: unknown }>
 }
 export interface Preview {
+  preview_id?: string
   scenario: Scenario
   packets: Packet[]
   packet_count: number
@@ -267,6 +269,9 @@ export interface Task {
   kind: keyof typeof kindNames
   status: 'queued' | 'running' | 'paused' | 'cancelling' | 'cancelled' | 'success' | 'partial' | 'failed'
   validation_status?: CheckState
+  wire_status?: Report['wire_status'] | null
+  semantic_status?: Report['semantic_status'] | null
+  sensitive_categories?: string[]
   name: string
   filename: string | null
   protocol: string
@@ -284,7 +289,7 @@ export interface Task {
 export interface TaskDetail extends Task {
   stage?: string
   compact?: boolean
-  input_snapshot: Partial<Scenario>
+  input_snapshot: Partial<Scenario> & { source_sha256?: string }
   logs: { time: string; message: string }[]
   report: Report | null
   packets: Packet[]

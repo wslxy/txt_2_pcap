@@ -1,5 +1,6 @@
 import { useState, type ComponentProps } from 'react'
 import { captureProfiles, defaults, ports, type Scenario, type HttpExchange } from './model'
+import { editBody, updateRequestLine, updateStatus, utf8Size } from './builderHttp'
 import { Tabs } from './ui'
 
 type FieldProps = Omit<ComponentProps<'input'>, 'onChange' | 'value' | 'type'> & { label: string }
@@ -294,10 +295,10 @@ function Body({ label, value, change }: { label: string; value: string; change: 
         className="mono"
         value={value}
         spellCheck={false}
-        onChange={(e) => change(e.target.value)}
+        onChange={(e) => change(editBody(value, e.target.value))}
         rows={4}
       />
-      <small>UTF-8 · {new TextEncoder().encode(value).length} 字节</small>
+      <small>UTF-8 · {utf8Size(value)} 字节</small>
     </label>
   )
 }
@@ -320,7 +321,7 @@ function HttpFields({ spec: s, update, response }: FieldSet & { response: boolea
           min={100}
           max={599}
           value={s.response_status}
-          change={(response_status) => update({ response_status: response_status! })}
+          change={(status) => update(updateStatus(s, status))}
           required
         />
       ) : (
@@ -330,7 +331,7 @@ function HttpFields({ spec: s, update, response }: FieldSet & { response: boolea
               label="请求方法"
               list="methods"
               value={s.method}
-              change={(method) => update({ method })}
+              change={(method) => update(updateRequestLine(s, { method }))}
               required
             />
             <datalist id="methods">
@@ -338,7 +339,12 @@ function HttpFields({ spec: s, update, response }: FieldSet & { response: boolea
                 <option key={name} value={name} />
               ))}
             </datalist>
-            <TextField label="URL" value={s.url} change={(url) => update({ url })} required />
+            <TextField
+              label="URL"
+              value={s.url}
+              change={(url) => update(updateRequestLine(s, { url }))}
+              required
+            />
           </div>
           <TextField
             label="Host"
@@ -373,14 +379,20 @@ function HttpFields({ spec: s, update, response }: FieldSet & { response: boolea
           添加常用头部…
         </option>
         {choices.map((name) => (
-          <option key={name}>{name}</option>
+          <option key={name} disabled={name === 'Content-Length' && s.exchanges.length > 0}>
+            {name}
+          </option>
         ))}
       </select>
-      <CheckBox
-        label="自动计算请求和响应的 Content-Length"
-        value={s.auto_content_length}
-        change={(auto_content_length) => update({ auto_content_length })}
-      />
+      {s.exchanges.length ? (
+        <small className="muted">多轮会话自动计算请求和响应的 Content-Length。</small>
+      ) : (
+        <CheckBox
+          label="自动计算请求和响应的 Content-Length"
+          value={s.auto_content_length}
+          change={(auto_content_length) => update({ auto_content_length })}
+        />
+      )}
       <Body
         label={type + '体'}
         value={response ? s.response_body : s.request_body}
@@ -490,7 +502,8 @@ function OtherFields({ spec: s, update }: FieldSet) {
 
 function Exchanges({ spec, update }: FieldSet) {
   const rounds = spec.exchanges || []
-  const [selected, setSelected] = useState(0)
+  const [requested, setSelected] = useState(0)
+  const selected = Math.min(requested, Math.max(0, rounds.length - 1))
   const current = rounds[selected]
   function change(fields: Partial<HttpExchange>) {
     update({ exchanges: rounds.map((round, i) => (i === selected ? { ...round, ...fields } : round)) })

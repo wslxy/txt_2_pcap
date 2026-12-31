@@ -1,0 +1,82 @@
+.builder-tools {
+  padding: 9px 16px;
+  border-top: 1px solid var(--line);
+  gap: 8px;
+}
+.builder-tools .link {
+  padding: 5px 6px;
+  font-size: 14px;
+}
+.builder-tools .link svg {
+  width: 16px;
+  height: 16px;
+}
+.builder-draft {
+  margin-inline-start: auto;
+  font-size: 13px;
+  gap: 5px;
+}
+.builder-draft .link {
+  font-size: 13px;
+}
+.builder-tools .link:hover:disabled {
+  text-decoration: none;
+}
+.builder dialog:has(.builder-raw) {
+  max-width: min(965px, 95vw);
+}
+.builder-raw-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.builder-raw-message .row {
+  margin-top: 6px;
+  justify-content: space-between;
+}
+.builder-raw-message .row label {
+  font-size: 13px;
+}
+.builder-raw-message select {
+  margin-inline-start: 6px;
+  width: auto;
+  padding: 3px 6px;
+  min-height: 32px;
+}
+.builder-raw .scope-note {
+  font-size: 14px;
+}
+@media (max-width: 760px) {
+  .builder-raw {
+    gap: 10px;
+  }
+  .builder-raw > .row.end {
+    position: sticky;
+    bottom: 0;
+    z-index: 1;
+    background: var(--surface);
+    border-top: 1px solid var(--line);
+    padding-block: 8px;
+  }
+  .builder-raw-pair {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .builder-raw-message textarea {
+    min-height: 98px;
+    height: 14dvh;
+  }
+  .builder-tools {
+    padding-inline: 10px;
+    gap: 5px;
+  }
+  .builder-draft {
+    margin-inline-start: 0;
+    width: 100%;
+  }
+  .builder-tools .link {
+    font-size: 13px;
+    gap: 4px;
+    padding: 5px 3px;
+  }
+}

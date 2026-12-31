@@ -1,7 +1,19 @@
 import { useEffect, useState } from 'react'
-import { Link, useLocation } from 'react-router-dom'
+import { Link, Navigate, useLocation } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import { useCaptureJob } from './useCaptureJob'
-import { ArrowRight, ChevronDown, Eye, Layers, Play, Settings } from 'lucide-react'
+import {
+  ArrowRight,
+  ChevronDown,
+  Eye,
+  FileText,
+  Layers,
+  Play,
+  Redo2,
+  RotateCcw,
+  Settings,
+  Undo2,
+} from 'lucide-react'
 import { request } from './api'
 import {
   protocols,
@@ -19,6 +31,9 @@ import { NumberField, ScenarioEditor } from './Fields'
 import PacketEdit from './PacketEdit'
 import SaveTemplate from './SaveTemplate'
 import Timeline from './Timeline'
+import BuilderRawHttp from './BuilderRawHttp'
+import { useBuilderHistory, type EditorState } from './builderHistory'
+import './builder.css'
 
 interface Draft {
   template?: Template
@@ -26,20 +41,111 @@ interface Draft {
   scenario?: Partial<Scenario>
   name?: string
 }
-function initialValues(draft: Draft, project?: Project) {
+function initialValues(draft: Draft, project?: Project): EditorState {
   const spec = scenarioWithDefaults(draft.template?.scenario, project?.defaults, draft.scenario)
   // Preview and export must resolve implicit times and random values identically.
   if (spec.seed == null) spec.seed = crypto.getRandomValues(new Uint32Array(1))[0]
   if (spec.start_time == null) spec.start_time = Date.now() / 1000
-  return spec
+  return {
+    spec,
+    name:
+      draft.name ||
+      draft.template?.name ||
+      (spec.protocol === 'http' ? 'HTTP ' + spec.method : spec.protocol.toUpperCase() + ' 会话'),
+    origin: draft.template,
+    editTemplate: draft.editTemplate,
+    expert: !!spec.overrides.length,
+  }
 }
 
-export default function Builder({ projectId, project }: { projectId: string; project?: Project }) {
-  const draft: Draft = useLocation().state || {}
-  const [spec, setSpec] = useState(() => initialValues(draft, project))
-  const [name, setName] = useState(draft.name || draft.template?.name || 'HTTP GET')
-  const [origin, setOrigin] = useState(draft.template)
-  const [expert, setExpert] = useState(!!spec.overrides.length)
+async function fetchPreview(projectId: string, spec: Scenario, tshark: boolean, signal?: AbortSignal) {
+  const result = await request<Preview>('/preview?compact=true', {
+    method: 'POST',
+    signal,
+    body: JSON.stringify({ project_id: projectId, scenario: spec, tshark }),
+  })
+  // Compact previews return just the resolved seed and start time. Always combine
+  // them with the exact submitted spec, including its full headers and bodies.
+  return { ...result, scenario: { ...spec, ...result.scenario } }
+}
+
+interface BuilderProps {
+  projectId: string
+  project?: Project
+}
+
+interface Source {
+  projectId: string
+  templateId?: string
+  taskId?: string
+  editTemplate?: boolean
+}
+
+export default function Builder(props: BuilderProps) {
+  const { state, key } = useLocation()
+  if (state == null) return <Editor {...props} draft={{}} />
+  if (state.fromKnowledge === true && state.scenario && typeof state.scenario === 'object') {
+    return <Editor {...props} draft={{ scenario: state.scenario, name: state.name }} />
+  }
+  if (state.blocked === true) {
+    return (
+      <div className="page">
+        <h1>手动构造</h1>
+        <p role="alert" className="scope-note">
+          来源项目已切换或旧链接已失效。请在对应项目重新打开任务或模板。
+        </p>
+        <Link className="link" to="/builder" replace>
+          新建当前项目会话
+        </Link>
+      </div>
+    )
+  }
+  // Older navigation entries embedded complete snapshots, occasionally from
+  // another project. Never hydrate a form or start a preview from those values.
+  if (
+    state.projectId !== props.projectId ||
+    state.scenario ||
+    state.template ||
+    !(typeof state.taskId === 'string' || typeof state.templateId === 'string')
+  ) {
+    return <Navigate replace to="/builder" state={{ blocked: true }} />
+  }
+  return <LoadSource {...props} source={state} entry={key} />
+}
+
+function LoadSource({ source, entry, ...props }: BuilderProps & { source: Source; entry: string }) {
+  const { taskId, templateId, projectId, editTemplate } = source
+  const load = useQuery({
+    queryKey: ['builder-source', projectId, taskId, templateId, entry],
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    queryFn: async ({ signal }): Promise<Draft> => {
+      if (taskId) {
+        const task = await request<TaskDetail>('/tasks/' + encodeURIComponent(taskId) + '?compact=true', {
+          signal,
+        })
+        if (task.kind !== 'generate' || task.project_id !== projectId)
+          throw new Error('当前项目没有此生成任务。')
+        return { scenario: task.input_snapshot, name: task.name }
+      }
+      const template = await request<Template>(
+        '/templates/' + encodeURIComponent(templateId!) + '?project_id=' + encodeURIComponent(projectId),
+        { signal },
+      )
+      if (!template.builtin && template.project_id !== projectId) throw new Error('当前项目没有此模板。')
+      return { template, editTemplate, scenario: editTemplate ? template.scenario : undefined }
+    },
+  })
+  if (load.isPending) return <Loading>正在载入构造器…</Loading>
+  if (!load.data) return <Failure error={load.error} retry={load.refetch} />
+  return <Editor {...props} draft={load.data} />
+}
+
+function Editor({ projectId, project, draft }: BuilderProps & { draft: Draft }) {
+  const history = useBuilderHistory(projectId, () => initialValues(draft, project))
+  const { spec, name, origin, expert } = history.current
+  const [raw, setRaw] = useState(false)
   const [more, setMore] = useState(false)
   const [tshark, setTshark] = useState(false)
   const [edit, setEdit] = useState<Packet>()
@@ -47,7 +153,10 @@ export default function Builder({ projectId, project }: { projectId: string; pro
   const [saved, setSaved] = useState('')
   const [preview, setPreview] = useState<Preview>()
   const [problem, setProblem] = useState<Error>()
-  const [reload, setReload] = useState(0)
+  const [intent, setIntent] = useState<{ manual: boolean; enhanced: boolean; frozen?: Scenario }>({
+    manual: false,
+    enhanced: false,
+  })
   const generate = useCaptureJob((scenario: Scenario) =>
     request<TaskDetail>('/jobs', {
       method: 'POST',
@@ -55,48 +164,57 @@ export default function Builder({ projectId, project }: { projectId: string; pro
     }),
   )
 
-  function resetResult() {
+  function refresh(manual = false, frozen?: Scenario) {
     generate.reset()
     setSaved('')
     setProblem(undefined)
     setPreview(undefined)
+    setIntent({ manual, enhanced: manual && tshark, frozen })
   }
   function update(next: Partial<Scenario>) {
-    resetResult()
-    setSpec((prev) => ({ ...prev, ...next }))
+    const fields = Object.keys(next) as (keyof Scenario)[]
+    const field = fields[0]
+    const grouped = fields.length === 1 && ['string', 'number'].includes(typeof next[field])
+    history.change({}, next, grouped ? field : '')
+    refresh()
   }
-  function retryPreview() {
-    resetResult()
-    setReload((v) => v + 1)
+  function travel(direction: 'undo' | 'redo') {
+    history.travel(direction)
+    refresh()
+  }
+  function replaceEditor(value: EditorState) {
+    history.change({ origin: undefined, editTemplate: false, ...value })
+    refresh()
   }
   useEffect(() => {
     const controller = new AbortController()
-    const timer = setTimeout(async () => {
-      try {
-        const result = await request<Preview>('/preview', {
-          method: 'POST',
-          signal: controller.signal,
-          body: JSON.stringify({ project_id: projectId, scenario: spec, tshark }),
-        })
-        if (!controller.signal.aborted) setPreview(result)
-      } catch (error) {
-        if (!controller.signal.aborted) setProblem(error as Error)
-      }
-    }, 280)
+    const timer = setTimeout(
+      async () => {
+        try {
+          const result = await fetchPreview(
+            projectId,
+            intent.frozen ?? spec,
+            intent.enhanced,
+            controller.signal,
+          )
+          if (!controller.signal.aborted) setPreview(result)
+        } catch (error) {
+          if (!controller.signal.aborted) setProblem(error as Error)
+        }
+      },
+      intent.manual ? 0 : 280,
+    )
     return () => {
       clearTimeout(timer)
       controller.abort()
     }
-  }, [projectId, spec, reload, tshark])
+  }, [projectId, spec, intent])
 
   async function applyEdit(next: PacketSpec) {
     const overrides = spec.overrides.filter((item) => item.index !== next.index)
     if (Object.keys(next).length > 1) overrides.push(next)
     const newSpec = { ...(preview?.scenario || spec), overrides }
-    const result = await request<Preview>('/preview', {
-      method: 'POST',
-      body: JSON.stringify({ project_id: projectId, scenario: newSpec }),
-    })
+    const result = await fetchPreview(projectId, newSpec, false)
     if (!result.report.passed) {
       const check = result.report.checks.find((c) => c.status === 'failed')
       throw new Error([check?.message || '结构检查未通过', check?.suggestion].filter(Boolean).join('。'))
@@ -109,28 +227,44 @@ export default function Builder({ projectId, project }: { projectId: string; pro
       !window.confirm('切换协议会清空逐包编辑和附加 HTTP 轮次，继续切换？')
     )
       return
-    if (!draft.editTemplate) setOrigin(undefined)
-    setName(value === 'http' ? 'HTTP ' + spec.method : value.toUpperCase() + ' 会话')
-    update({
-      protocol: value,
-      tcp_mode: 'full',
-      separate_fin_acks: false,
-      exchanges: [],
-      http_pipelining: false,
-      server_port: project?.defaults.server_port ?? null,
-      overrides: [],
+    history.change({
+      origin: history.current.editTemplate ? origin : undefined,
+      name: value === 'http' ? 'HTTP GET' : value.toUpperCase() + ' 会话',
+      // Only network and timing settings cross protocol boundaries. In particular,
+      // never carry hidden HTTP headers and bodies into a UDP packet or template.
+      spec: scenarioWithDefaults({
+        protocol: value,
+        client_ip: spec.client_ip,
+        server_ip: spec.server_ip,
+        client_mac: spec.client_mac,
+        server_mac: spec.server_mac,
+        client_port: spec.client_port,
+        server_port: project?.defaults.server_port ?? null,
+        vlan: spec.vlan,
+        vlan_priority: spec.vlan_priority,
+        ttl: spec.ttl,
+        seed: spec.seed,
+        start_time: spec.start_time,
+        interval: spec.interval,
+        capture_profile: spec.capture_profile,
+        rtt_ms: spec.rtt_ms,
+        server_delay_ms: spec.server_delay_ms,
+      }),
     })
+    refresh()
   }
   function switchMode(value: boolean) {
     if (!value && spec.overrides.length) {
       if (!window.confirm('切换到自动模式会清空逐包编辑，继续切换？')) return
-      update({ overrides: [] })
+      history.change({ expert: false }, { overrides: [] })
+      refresh()
+    } else if (value !== expert) {
+      history.change({ expert: value })
     }
-    setExpert(value)
   }
   const task = generate.data
   const ready = !!name.trim() && !!preview?.report.passed && !generate.isPending
-  const editTemplate = draft.editTemplate && origin && !origin.builtin ? origin : undefined
+  const editTemplate = history.current.editTemplate && origin && !origin.builtin ? origin : undefined
   return (
     <div className="page builder">
       <header className="page-header">
@@ -145,7 +279,7 @@ export default function Builder({ projectId, project }: { projectId: string; pro
             <Layers />
             {editTemplate ? '更新模板' : '保存为模板'}
           </button>
-          <button className="btn" disabled={generate.isPending} onClick={retryPreview}>
+          <button className="btn" disabled={generate.isPending} onClick={() => refresh(true)}>
             <Eye />
             预览
           </button>
@@ -169,7 +303,7 @@ export default function Builder({ projectId, project }: { projectId: string; pro
                 maxLength={120}
                 value={name}
                 onChange={(e) => {
-                  setName(e.target.value)
+                  history.change({ name: e.target.value }, undefined, 'name')
                   generate.reset()
                 }}
               />
@@ -230,11 +364,70 @@ export default function Builder({ projectId, project }: { projectId: string; pro
                 checked={tshark}
                 change={(value) => {
                   setTshark(value)
-                  resetResult()
+                  refresh()
                 }}
               />
+              {tshark && <small className="muted">仅在点击「预览」或「生成 PCAP」时运行增强验证。</small>}
             </div>
           )}
+          <div className="builder-tools row">
+            {spec.protocol === 'http' && (
+              <button className="btn small" type="button" onClick={() => setRaw(true)}>
+                <FileText /> 原始 HTTP
+              </button>
+            )}
+            <button className="link" type="button" disabled={!history.canUndo} onClick={() => travel('undo')}>
+              <Undo2 /> 撤销
+            </button>
+            <button className="link" type="button" disabled={!history.canRedo} onClick={() => travel('redo')}>
+              <Redo2 /> 重做
+            </button>
+            <button className="link" type="button" onClick={() => replaceEditor(initialValues({}, project))}>
+              <RotateCcw /> 恢复默认
+            </button>
+            <div className="builder-draft row">
+              <span
+                className="muted"
+                title="每个项目保留一份最近编辑的表单，最多五个项目。刷新或关闭标签页后清除。"
+              >
+                {history.previous
+                  ? history.dirty
+                    ? '旧稿已保留，暂停暂存'
+                    : '此项目有未恢复草稿'
+                  : history.dirty
+                    ? '草稿已暂存'
+                    : '临时草稿'}{' '}
+                · 仅当前标签页
+              </span>
+              {history.previous && (
+                <button
+                  className="link"
+                  type="button"
+                  onClick={() => {
+                    history.clear()
+                    replaceEditor(history.previous!)
+                  }}
+                >
+                  恢复草稿
+                </button>
+              )}
+              {history.previous && history.dirty && (
+                <button className="link" type="button" onClick={history.overwrite}>
+                  覆盖旧草稿
+                </button>
+              )}
+              {(history.previous || history.dirty) && (
+                <button
+                  className="link"
+                  type="button"
+                  title="清除暂存副本，保留当前表单"
+                  onClick={history.clear}
+                >
+                  清除草稿
+                </button>
+              )}
+            </div>
+          </div>
         </div>
         {saved && (
           <div role="status" className="notice">
@@ -273,7 +466,7 @@ export default function Builder({ projectId, project }: { projectId: string; pro
           <ScenarioEditor key={spec.protocol} spec={spec} update={update} />
           {problem ? (
             <div>
-              <Failure error={problem} retry={retryPreview} />
+              <Failure error={problem} retry={() => refresh(true)} />
             </div>
           ) : !preview ? (
             <section className="panel">
@@ -282,7 +475,9 @@ export default function Builder({ projectId, project }: { projectId: string; pro
           ) : (
             <Timeline
               key={task?.id || 'preview'}
-              taskId={task?.compact ? task.id : undefined}
+              taskId={task?.compact && task.report ? task.id : undefined}
+              previewId={task?.report ? undefined : preview.preview_id}
+              refreshPreview={() => refresh(false, preview.scenario)}
               packets={task?.report ? task.packets : preview.packets}
               report={task?.report || preview.report}
               edit={expert ? setEdit : undefined}
@@ -290,6 +485,7 @@ export default function Builder({ projectId, project }: { projectId: string; pro
           )}
         </div>
       </fieldset>
+      {raw && <BuilderRawHttp spec={spec} apply={update} close={() => setRaw(false)} />}
       {edit && (
         <PacketEdit
           packet={edit}
@@ -306,7 +502,7 @@ export default function Builder({ projectId, project }: { projectId: string; pro
           existing={editTemplate}
           close={() => setSaving(false)}
           saved={(template) => {
-            setOrigin(template)
+            history.change({ origin: template })
             setSaved(template.name)
             setSaving(false)
           }}

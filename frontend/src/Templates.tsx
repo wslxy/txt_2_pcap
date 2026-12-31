@@ -123,7 +123,7 @@ export default function Templates({ projectId }: { projectId: string }) {
                     title="编辑模板"
                     className="icon-btn"
                     to="/builder"
-                    state={{ template: item, scenario: item.scenario, editTemplate: true }}
+                    state={{ projectId, templateId: item.id, editTemplate: true }}
                   >
                     <Pencil />
                   </Link>
@@ -140,7 +140,7 @@ export default function Templates({ projectId }: { projectId: string }) {
                   </button>
                 </>
               )}
-              <Link className="btn small" to="/builder" state={{ template: item }}>
+              <Link className="btn small" to="/builder" state={{ projectId, templateId: item.id }}>
                 使用模板
                 <ArrowRight />
               </Link>
@@ -183,7 +183,7 @@ export default function Templates({ projectId }: { projectId: string }) {
               <pre>{JSON.stringify(active.scenario, null, 2)}</pre>
             </details>
             <div className="row end">
-              <Link to="/builder" state={{ template: active }} className="btn primary">
+              <Link to="/builder" state={{ projectId, templateId: active.id }} className="btn primary">
                 使用模板
                 <ArrowRight />
               </Link>

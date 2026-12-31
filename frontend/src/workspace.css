@@ -110,6 +110,45 @@ body:has(.timeline.expanded) {
 .timeline-search {
   padding: 0 12px 10px;
 }
+.packet-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+  align-items: center;
+  gap: 8px;
+}
+.packet-filters > :is(select, input) {
+  min-width: 0;
+  padding: 7px 9px;
+  font-size: 14px;
+}
+.packet-filters input[type='search'],
+.packet-filters .row {
+  grid-column: 1 / -1;
+}
+.packet-filters .row {
+  justify-content: space-between;
+  font-size: 13px;
+}
+.task-outcome {
+  display: grid;
+  gap: 3px;
+  font-size: 14px;
+}
+.partial-note {
+  color: #895300;
+  font-weight: 600;
+}
+.coverage-note {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.coverage-note .link {
+  justify-self: start;
+}
+.sensitive-notice {
+  font-size: 14px;
+}
 .timeline-table {
   margin: 0 12px 13px;
   max-height: 405px;

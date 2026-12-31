@@ -5,7 +5,7 @@ import { ChevronDown, Copy, Download, Folder, Pencil, Plus, Trash2 } from 'lucid
 import { request, upload, useProjects } from './api'
 import { dateTime, scenarioWithDefaults, type Project, type Scenario } from './model'
 import { NetworkFields, TextField } from './Fields'
-import { Failure, ImportFile, Loading, Modal, SafeDownload } from './ui'
+import { Failure, ImportFile, Loading, Modal, SafeDownload, ShareSummary } from './ui'
 
 interface Props {
   projectId: string
@@ -142,6 +142,9 @@ export default function Projects({ projectId, selectProject }: Props) {
           </button>
         </div>
       </header>
+      <p className="scope-note">
+        「导出 ZIP」包含原始抓包和明文配置，适合内部备份。对外提供统计时请使用「分享摘要」。
+      </p>
       {manage.isPending && <Loading>正在处理项目…</Loading>}
       {!removing && <Failure error={manage.error} />}
       <Failure error={projects.error} retry={projects.refetch} />
@@ -176,10 +179,15 @@ export default function Projects({ projectId, selectProject }: Props) {
                     <Copy />
                     复制
                   </button>
-                  <SafeDownload href={'/projects/' + p.id + '/export'} filename={'project-' + p.id + '.zip'} className="btn small">
+                  <SafeDownload
+                    href={'/projects/' + p.id + '/export'}
+                    filename={'project-' + p.id + '.zip'}
+                    className="btn small"
+                  >
                     <Download />
                     导出 ZIP
                   </SafeDownload>
+                  <ShareSummary path={'/projects/' + p.id} />
                   {p.id !== 'default' && (
                     <button
                       type="button"

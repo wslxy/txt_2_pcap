@@ -91,6 +91,9 @@ export default function ReportView({ report, packets, select }: Props) {
   const available = new Set(packets.map((packet) => packet.index))
   const [filter, setFilter] = useState<CheckState | ''>('')
   const [limit, setLimit] = useState(40)
+  const missing = report.checks.filter(
+    (c) => c.status === 'skipped' && (c.field !== 'tshark' || report.tshark.requested),
+  )
   const checks = report.checks
     .filter((check) => !filter || check.status === filter)
     .sort((a, b) => states.indexOf(a.status) - states.indexOf(b.status))
@@ -98,9 +101,45 @@ export default function ReportView({ report, packets, select }: Props) {
     <div className="panel-body stack">
       <div className="row">
         <strong>校验结果</strong>
-        <Status value={report.status} />
+        {report.semantic_status === 'partial' ? (
+          <span className="partial-note">部分检查</span>
+        ) : (
+          <Status value={report.status} />
+        )}
         <span className="muted">{report.packet_count} 个数据包</span>
       </div>
+      {!!report.sensitive_categories?.length && (
+        <p className="scope-note">
+          发现可能敏感的内容（{report.sensitive_categories.join('、')}）。对外分享请使用分享摘要。
+        </p>
+      )}
+      {missing.length > 0 && (
+        <div className="scope-note coverage-note">
+          <strong>未完成的检查</strong>
+          {missing.slice(0, 3).map((c, i) => (
+            <div key={i}>
+              {c.packet && available.has(c.packet) && (
+                <button type="button" className="link" onClick={() => select(c.packet!)}>
+                  定位 #{c.packet}
+                </button>
+              )}{' '}
+              {c.message}
+            </div>
+          ))}
+          {missing.length > 3 && (
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                setFilter('skipped')
+                setLimit(40)
+              }}
+            >
+              查看全部未检查项
+            </button>
+          )}
+        </div>
+      )}
       <div className="row report-filters">
         {states.map((key) => (
           <button

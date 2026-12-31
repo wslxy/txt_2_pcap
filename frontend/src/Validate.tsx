@@ -106,6 +106,11 @@ export default function Validate({ projectId }: { projectId: string }) {
                 任务详情
                 <ArrowRight />
               </Link>
+              {task.downloads.pcap && (
+                <Link className="link" to={'/analysis?task=' + task.id}>
+                  查看会话与对比
+                </Link>
+              )}
             </div>
             <Downloads task={task} />
           </div>

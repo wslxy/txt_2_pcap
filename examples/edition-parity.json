@@ -1,0 +1,204 @@
+{
+  "version": "1.4.0",
+  "defaults": {
+    "seed": 616,
+    "start_time": 1700000000,
+    "vlan": 73,
+    "vlan_priority": 3
+  },
+  "networks": {
+    "4": {},
+    "6": {
+      "client_ip": "2001:db8::10",
+      "server_ip": "2001:db8::20"
+    }
+  },
+  "cases": [
+    {
+      "template_id": "http-get",
+      "family": 4,
+      "frames": 9,
+      "sha256": "d5f1b51f5ca4c2a9a324b0c9a00ddad5b533ee8e49ff62852d6a83fcb5bb1ed2"
+    },
+    {
+      "template_id": "http-get",
+      "family": 6,
+      "frames": 9,
+      "sha256": "b0bcd306eb6ac65fedc9f8fdfd3cbf73dec37a592edc47a8fbcc392528ca91a6"
+    },
+    {
+      "template_id": "http-post",
+      "family": 4,
+      "frames": 9,
+      "sha256": "123ec1d33e50e45a56e865f90eb4a5155e7a7fecbbca33be8207b8403b64db8f"
+    },
+    {
+      "template_id": "http-post",
+      "family": 6,
+      "frames": 9,
+      "sha256": "c40c69f23763ab720f51779c215cc1be20da6cc6dde930196543c7f9b2a98928"
+    },
+    {
+      "template_id": "http-login",
+      "family": 4,
+      "frames": 9,
+      "sha256": "fbc04c7855db8cc4f4ebb8d34b31acfe492b09a256756ab6d7284a8072e2dcd5"
+    },
+    {
+      "template_id": "http-login",
+      "family": 6,
+      "frames": 9,
+      "sha256": "4aab8b088d9da081b341c4da779e0d8fca1dc666637cead2a0a8b643405cd5d0"
+    },
+    {
+      "template_id": "http-401",
+      "family": 4,
+      "frames": 9,
+      "sha256": "66dbb0d8de21cf86c729e90c2056752e49a41982ffde993d80a30004d36c32ec"
+    },
+    {
+      "template_id": "http-401",
+      "family": 6,
+      "frames": 9,
+      "sha256": "b6c2d69aa60a858bd63f162b6d14a5b2f3cad1d88329ea10fd277db977816057"
+    },
+    {
+      "template_id": "http-403",
+      "family": 4,
+      "frames": 9,
+      "sha256": "e48b5d15ce9ff5fa1860272ee4a9f0c74f5e0d12a057611e4cc5ba82a090126f"
+    },
+    {
+      "template_id": "http-403",
+      "family": 6,
+      "frames": 9,
+      "sha256": "ba14a08623a7e688ea46fae093abb8d46e1cca02c7c5cfeae369b5311e36296d"
+    },
+    {
+      "template_id": "http-404",
+      "family": 4,
+      "frames": 9,
+      "sha256": "4a1733c035657cc275d63d2a979c80a6894f03c4e8f787d701ebd0db5af5a683"
+    },
+    {
+      "template_id": "http-404",
+      "family": 6,
+      "frames": 9,
+      "sha256": "bcf6808c92afd730282d35ac881bc2930d07a823d8d4b13866c3d826e582b313"
+    },
+    {
+      "template_id": "http-500",
+      "family": 4,
+      "frames": 9,
+      "sha256": "00ada92bc4f44fb7f7cf04a4cc5302f3a6c55fb8fff818d1a74d9fee75b6d094"
+    },
+    {
+      "template_id": "http-500",
+      "family": 6,
+      "frames": 9,
+      "sha256": "5576c3b638f2e24c8fb2824b00cd235fb962275b0c8b4acdbc6f12ae09ef4fc3"
+    },
+    {
+      "template_id": "http-download",
+      "family": 4,
+      "frames": 9,
+      "sha256": "d61217ddae43c13895ec4227ee716c0fe906c2d5ed6e64be6c6ac75f582b68dc"
+    },
+    {
+      "template_id": "http-download",
+      "family": 6,
+      "frames": 9,
+      "sha256": "0ffd3b83037f98cfa05e13488e191ff38a87bc94df3f2650def389e30645df25"
+    },
+    {
+      "template_id": "tcp-handshake",
+      "family": 4,
+      "frames": 3,
+      "sha256": "c69a40c0a0287898327fc530fd605f438d2c9840bfb76538c03a5a3011d0aedd"
+    },
+    {
+      "template_id": "tcp-handshake",
+      "family": 6,
+      "frames": 3,
+      "sha256": "b3ff99ac16153cb020a6af3da7f9746ac5ef29f545c9eb705ad7dd715b4a7d42"
+    },
+    {
+      "template_id": "tcp-rst",
+      "family": 4,
+      "frames": 4,
+      "sha256": "a252edd64b5008e6d61a9184226025dd70bab530fefcb317368ac1ff2dad99bc"
+    },
+    {
+      "template_id": "tcp-rst",
+      "family": 6,
+      "frames": 4,
+      "sha256": "6b4dbe5d3228dc9a6dc4b2be85b1bd04a30159413a186c8ef58581cee3173739"
+    },
+    {
+      "template_id": "udp",
+      "family": 4,
+      "frames": 2,
+      "sha256": "159cb87ac8e7270abee3996a707e1d73fb3642748303fe9de047cde08ee8ceb8"
+    },
+    {
+      "template_id": "udp",
+      "family": 6,
+      "frames": 2,
+      "sha256": "1f82055ede1800236478587d14471a12b86a1dae9d6c8fc757a2b0cea9774e7b"
+    },
+    {
+      "template_id": "dns",
+      "family": 4,
+      "frames": 2,
+      "sha256": "941e190419c9cc6a59cd123b309389a17902b40023a1daa7719181485962d6e8"
+    },
+    {
+      "template_id": "dns",
+      "family": 6,
+      "frames": 2,
+      "sha256": "ac99ff54cdf95f2c82ffcb477610264d42ed80601b8a5c43a08afbc4b62913b5"
+    },
+    {
+      "template_id": "icmp",
+      "family": 4,
+      "frames": 2,
+      "sha256": "876f057c918a9a357893ab32567979703fb72c556218010f118bbd4fd21917cf"
+    },
+    {
+      "template_id": "icmp",
+      "family": 6,
+      "frames": 2,
+      "sha256": "066681bd2b290e4043b104a4da294e422018660f8c9247d2b5e35fa15765c0bd"
+    },
+    {
+      "template_id": "arp",
+      "family": 4,
+      "frames": 2,
+      "sha256": "9af6335314bc49da592cf26c1a60d9dff0ee25209fcc1e9298b119e375c15768"
+    },
+    {
+      "template_id": "mqtt",
+      "family": 4,
+      "frames": 9,
+      "sha256": "e18a94df212b70ab358d8f7b69a6ca6159d0f7cebcefa764e95cb61955d73bb5"
+    },
+    {
+      "template_id": "mqtt",
+      "family": 6,
+      "frames": 9,
+      "sha256": "15cee8d99e9027a6242cb7c0281b0762ed4af19d0549f05963c36bf382cc179d"
+    },
+    {
+      "template_id": "modbus",
+      "family": 4,
+      "frames": 9,
+      "sha256": "2e8849e956a263467bb41dd56a93fdf89ec6466f3a5b6b33568b1f7713500231"
+    },
+    {
+      "template_id": "modbus",
+      "family": 6,
+      "frames": 9,
+      "sha256": "310cb909e242e0e902cea8c1e04a3c81ece433cef0fe2cfb129a69fe56d69cbd"
+    }
+  ]
+}

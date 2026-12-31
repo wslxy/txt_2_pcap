@@ -24,7 +24,10 @@ from . import VERSION
 from .migrations import SCHEMA_VERSION
 from .schemas import Cleanup, Project, Scenario, Template, input_issue
 from .services.captures import generate, preview, validate_upload
+from .services.analysis import register_analysis
+from .services.sharing import register_sharing
 from .services.jobs import CaptureJobs
+from .services.previews import PreviewCache
 from .services.reports import packet_page, timeline
 from .services.projects import MAX_ARCHIVE, copy_project, export_project, import_project
 from .store import APIError, Store, encode, public_task
@@ -129,7 +132,7 @@ def _errors(app: FastAPI) -> None:
         return error(500, "IO_ERROR", "本地存储操作失败，请检查数据目录和可用空间")
 
 
-def _project_routes(api: APIRouter, store: Store) -> None:
+def _project_routes(api: APIRouter, store: Store, previews: PreviewCache) -> None:
     @api.get("/projects")
     def projects():
         return store.list_projects()
@@ -152,7 +155,9 @@ def _project_routes(api: APIRouter, store: Store) -> None:
 
     @api.delete("/projects/{project_id}")
     def remove_project(project_id: str):
-        store.delete_project(project_id)
+        with store.file_lock:
+            store.delete_project(project_id)
+            previews.clear(project_id)
         return {"deleted": project_id}
 
     @api.post("/projects/{project_id}/copy")
@@ -220,7 +225,7 @@ def _template_routes(api: APIRouter, store: Store) -> None:
             "Content-Disposition": f'attachment; filename="template-{template_id}.json"'})
 
 
-def _task_routes(api: APIRouter, store: Store, jobs: CaptureJobs) -> None:
+def _task_routes(api: APIRouter, store: Store, jobs: CaptureJobs, previews: PreviewCache) -> None:
     slots = threading.BoundedSemaphore(4)
 
     @api.post("/jobs", status_code=202)
@@ -240,9 +245,13 @@ def _task_routes(api: APIRouter, store: Store, jobs: CaptureJobs) -> None:
         return jobs.retry(task_id)
 
     @api.post("/preview")
-    def preview_capture(body: Scenario):
+    def preview_capture(body: Scenario, compact: bool = False):
         with slots:
-            return preview(store, body)
+            return preview(store, body, cache=previews if compact else None)
+
+    @api.get("/preview/{preview_id}/packets/{index}")
+    def preview_packet(preview_id: str, index: int):
+        return previews.packet(preview_id, index)
 
     @api.post("/generate")
     def generate_capture(body: Scenario):
@@ -307,6 +316,7 @@ def _task_routes(api: APIRouter, store: Store, jobs: CaptureJobs) -> None:
 def create_app(data_dir: Path | None = None) -> FastAPI:
     store = Store(data_dir or Path(os.environ.get("TXT2PCAP_DATA", BACKEND / "data")))
     jobs = CaptureJobs(store)
+    previews = PreviewCache()
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -314,6 +324,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         try:
             yield
         finally:
+            previews.clear()
             jobs.shutdown()
             if shutdown:
                 shutdown()
@@ -321,6 +332,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="Txt2Pcap Studio", version=VERSION, lifespan=lifespan)
     app.state.store = store
     app.state.jobs = jobs
+    app.state.previews = previews
     app.add_middleware(LocalRequests)
     _errors(app)
     api = APIRouter(prefix="/api")
@@ -344,9 +356,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         status_code = 200 if evidence["ready"] else 503
         return JSONResponse({"status": "ready" if evidence["ready"] else "not_ready", **evidence}, status_code=status_code)
 
-    _project_routes(api, store)
+    _project_routes(api, store, previews)
     _template_routes(api, store)
-    _task_routes(api, store, jobs)
+    _task_routes(api, store, jobs, previews)
+    register_analysis(api, store)
+    register_sharing(api, store)
     app.include_router(api)
     from backend.batches import register_batches
 

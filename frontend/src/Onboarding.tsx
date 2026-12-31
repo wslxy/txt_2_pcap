@@ -36,7 +36,7 @@ const steps: OnboardingStep[] = [
   {
     title: '选择一个项目',
     description: '可以直接使用默认项目，或为不同实验创建独立项目。',
-    detail: '在项目管理中设置默认网络地址、描述和标签。模板、抓包和任务历史可以随项目一起导出为 ZIP。',
+    detail: '在项目管理中设置默认网络地址、描述和标签。导出 ZIP 用于完整备份，分享摘要只保留统计和检查分类。',
     icon: Folder,
     route: '/projects',
     action: '打开项目管理',
@@ -53,7 +53,7 @@ const steps: OnboardingStep[] = [
     title: '手动构造和逐包编辑',
     description: '从自动模式开始，先观察一条 HTTP 会话的 9 个包。',
     detail:
-      '在「响应」中修改正文，观察长度变化。在「多轮」中追加第二次请求，或切到专家模式编辑单个包。检查通过后点击「生成 PCAP」。',
+      '可以粘贴原始 HTTP，也可以修改「响应」中的正文。试试撤销和重做。切换页面时，本标签页会在内存中保留最近的编辑草稿。',
     icon: SlidersHorizontal,
     route: '/builder',
     action: '打开手动构造',
@@ -62,7 +62,7 @@ const steps: OnboardingStep[] = [
     title: '批量制作测试集合',
     description: '批量页面支持 CSV、JSONL 和参数矩阵。',
     detail:
-      '先预览检查输入，再开始生成。每条记录会单独回读验证，任务支持暂停、继续、取消、重试和整批 ZIP 下载。',
+      '快速检查用于发现输入错误，完整预检会生成临时文件并逐包回读。制作后可修订失败行，复用已验证的成功文件。',
     icon: Files,
     route: '/batch',
     action: '打开批量制作',
@@ -71,7 +71,7 @@ const steps: OnboardingStep[] = [
     title: '验证已有 PCAP',
     description: '把 PCAP 或 PCAPNG 拖入验证中心，点击「开始验证」。',
     detail:
-      '报告会标出错误包号和检查范围。检测到 TShark 时，可启用增强校验，对照地址、端口、序列号和应用字段。',
+      '查看失败和未检查项，点击包号定位。打开「会话与对比」，选择两次生成或验证任务，比较文件、TCP 数据流及 HTTP 消息。',
     icon: ShieldCheck,
     route: '/validate',
     action: '打开 PCAP 验证',

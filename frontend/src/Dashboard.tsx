@@ -67,16 +67,38 @@ function TaskRows({ tasks }: { tasks: Task[] }) {
                   </div>
                 </td>
                 <td>
-                  <Status value={task.status} />
-                  {task.status === 'success' && task.validation_status === 'warning' && (
-                    <Status value="warning" />
-                  )}
+                  <div className="task-outcome">
+                    <div className="row compact">
+                      <Status value={task.status} />
+                      {task.status === 'success' && task.validation_status === 'warning' && (
+                        <Status value="warning" />
+                      )}
+                    </div>
+                    {['success', 'failed', 'partial', 'cancelled'].includes(task.status) && (
+                      <small className="muted">
+                        结构{task.wire_status ? statusNames[task.wire_status] : '未记录'} ·{' '}
+                        <span className={task.semantic_status === 'partial' ? 'partial-note' : undefined}>
+                          语义
+                          {task.semantic_status === 'partial'
+                            ? '部分检查'
+                            : task.semantic_status
+                              ? statusNames[task.semantic_status]
+                              : '未记录'}
+                        </span>
+                      </small>
+                    )}
+                  </div>
                 </td>
                 <td>{task.packet_count ?? '—'}</td>
                 <td>{dateTime(task.started_at)}</td>
                 <td>
                   {file ? (
-                    <SafeDownload className="link" href={file} filename={task.filename || task.name} title={task.filename || task.name}>
+                    <SafeDownload
+                      className="link"
+                      href={file}
+                      filename={task.filename || task.name}
+                      title={task.filename || task.name}
+                    >
                       <Download />
                       {task.downloads.pcap ? '下载' : task.downloads.zip ? 'ZIP' : '报告'}
                     </SafeDownload>
@@ -185,6 +207,7 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
   const [tab, setTab] = useState('全部')
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
+  const [coverage, setCoverage] = useState('')
   const [limit, setLimit] = useState(30)
   const matches =
     tasks.data?.filter(
@@ -193,6 +216,7 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
           kindNames[task.kind] === tab ||
           (compact && tab === '生成' && task.kind === 'batch')) &&
         (!status || task.status === status) &&
+        (!coverage || (task.semantic_status || 'unknown') === coverage) &&
         [task.name, task.filename, task.protocol, task.id]
           .join(' ')
           .toLowerCase()
@@ -236,6 +260,13 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
               </option>
             ))}
           </select>
+          <select aria-label="按语义覆盖筛选" value={coverage} onChange={(e) => setCoverage(e.target.value)}>
+            <option value="">全部语义检查</option>
+            <option value="partial">部分检查</option>
+            <option value="passed">语义通过</option>
+            <option value="failed">语义失败</option>
+            <option value="unknown">未记录</option>
+          </select>
         </div>
       )}
       <Tabs
@@ -254,7 +285,7 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
         )}
         {tasks.isSuccess && !matches.length && (
           <div className="empty">
-            {tab === '全部' && !query && !status ? '当前项目暂无任务' : '暂无匹配任务'}
+            {tab === '全部' && !query && !status && !coverage ? '当前项目暂无任务' : '暂无匹配任务'}
             <Link to={tab === '验证' ? '/validate' : tab === '批量' ? '/batch' : '/builder'} className="link">
               {tab === '验证' ? '验证文件' : tab === '批量' ? '批量制作' : '新建会话'}
               <ArrowRight />
@@ -330,16 +361,14 @@ export function Dashboard({
         ))}
         {tasks.data?.some((t) => ['running', 'queued', 'paused', 'cancelling'].includes(t.status)) && (
           <footer className="task-breakdown row">
-            {(['running', 'queued', 'paused', 'cancelling'] as const).map(
-              (status) => {
-                const count = tasks.data.filter((t) => t.status === status).length
-                return count ? (
-                  <span key={status}>
-                    {statusNames[status]} <b>{count}</b>
-                  </span>
-                ) : null
-              },
-            )}
+            {(['running', 'queued', 'paused', 'cancelling'] as const).map((status) => {
+              const count = tasks.data.filter((t) => t.status === status).length
+              return count ? (
+                <span key={status}>
+                  {statusNames[status]} <b>{count}</b>
+                </span>
+              ) : null
+            })}
           </footer>
         )}
       </div>

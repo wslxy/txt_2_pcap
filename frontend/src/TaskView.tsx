@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
+import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, ChevronDown, SlidersHorizontal } from 'lucide-react'
 import { request } from './api'
 import { dateTime, kindNames, type TaskDetail } from './model'
@@ -12,6 +12,7 @@ interface Props {
 }
 export default function TaskView({ projectId, selectProject }: Props) {
   const { id } = useParams()
+  const [search] = useSearchParams()
   const navigate = useNavigate()
   const client = useQueryClient()
   const detail = useQuery({
@@ -36,6 +37,9 @@ export default function TaskView({ projectId, selectProject }: Props) {
   if (detail.isPending) return <Loading />
   if (!task) return <Failure error={detail.error} retry={detail.refetch} />
   if (task.kind === 'batch') return <Navigate replace to={'/batch/' + task.id} />
+  const requested = Number(search.get('packet'))
+  const focus = task.packets?.some((p) => p.index === requested) ? requested : undefined
+  const missingSource = task.kind === 'validate' && !task.input_snapshot.source_sha256
   return (
     <div className="page task-detail">
       <header className="page-header">
@@ -59,7 +63,12 @@ export default function TaskView({ projectId, selectProject }: Props) {
                 取消任务
               </button>
             )}
-            {!['success', 'queued', 'running', 'cancelling'].includes(task.status) && (
+            {missingSource && ['failed', 'cancelled'].includes(task.status) && (
+              <Link to="/validate" className="btn small" title="旧任务未保留原件摘要，请重新上传">
+                重新上传
+              </Link>
+            )}
+            {!missingSource && !['success', 'queued', 'running', 'cancelling'].includes(task.status) && (
               <button className="btn small" disabled={retry.isPending} onClick={() => retry.mutate()}>
                 重试任务
               </button>
@@ -71,11 +80,7 @@ export default function TaskView({ projectId, selectProject }: Props) {
             </button>
           ) : (
             task.kind === 'generate' && (
-              <Link
-                className="btn small"
-                to="/builder"
-                state={{ scenario: task.input_snapshot, name: task.name }}
-              >
+              <Link className="btn small" to="/builder" state={{ projectId, taskId: task.id }}>
                 <SlidersHorizontal />
                 载入构造器
               </Link>
@@ -95,6 +100,13 @@ export default function TaskView({ projectId, selectProject }: Props) {
           <Failure error={cancel.error} />
           <Failure error={retry.error} />
           <Downloads task={task} />
+          {task.downloads.pcap && task.project_id === projectId && (
+            <div className="row">
+              <Link className="link" to={'/analysis?task=' + task.id}>
+                查看会话与对比
+              </Link>
+            </div>
+          )}
           <details className="disclosure">
             <summary>
               任务日志和配置快照
@@ -114,7 +126,8 @@ export default function TaskView({ projectId, selectProject }: Props) {
       </section>
       {task.report && (
         <Timeline
-          key={task.id}
+          key={task.id + '-' + (focus || '')}
+          initialPacket={focus}
           taskId={task.compact ? task.id : undefined}
           packets={task.packets}
           report={task.report}
