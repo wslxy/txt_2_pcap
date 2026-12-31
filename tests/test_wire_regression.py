@@ -144,7 +144,7 @@ def test_tshark_differences_identify_packet_and_do_not_read_twice(tmp_path, monk
             if i == 6:
                 fields.update({"http.response.code": 401, "tcp.checksum.status": 0})
             lines.append("\t".join(str(fields.get(name, "")) for name in FIELDS))
-        return subprocess.CompletedProcess([], 0, "\n".join(lines), "")
+        return subprocess.CompletedProcess([], 0, "\n".join(lines).encode(), b"")
 
     original = validation._records
     reads = []
@@ -168,7 +168,7 @@ def test_tshark_differences_identify_packet_and_do_not_read_twice(tmp_path, monk
     }
     assert result["packets"][3]["status"] == result["packets"][5]["status"] == "failed"
     monkeypatch.setattr(
-        validation.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, "1\tTCP\n" * 9, "")
+        validation.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, b"1\tTCP\n" * 9, b"")
     )
     assert not validation.validate_pcap(path, use_tshark=True)["passed"]
 

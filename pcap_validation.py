@@ -1286,18 +1286,26 @@ def _external(path: Path, requested: bool, checks: _Checks, rows: list[dict]) ->
             reason = result["reason"] or "本机未检测到 tshark"
         checks.add("skipped", None, "tshark", "可选增强验证", None, reason)
         return result
-    args = ["-n", "-r", str(path.resolve()), "-T", "fields", "-E", "occurrence=f"]
+    # The child may not have access to the project directory. Send the bounded
+    # capture as binary stdin, without disclosing or changing local paths.
+    args = ["-n", "-r", "-", "-T", "fields", "-E", "occurrence=f"]
     for protocol in ("ip", "tcp", "udp"):
         args.extend(("-o", f"{protocol}.check_checksum:TRUE"))
     for field_name in FIELDS:
         args.extend(("-e", field_name))
-    result["args"] = ["tshark", "-n", "-r", path.name, *args[3:]]
+    result["args"] = ["tshark", *args]
     try:
-        completed = subprocess.run([binary, *args], capture_output=True, timeout=15,
-                                   encoding="utf-8", errors="replace", check=False)
-        result.update(exit_code=completed.returncode, stderr=completed.stderr.replace(str(path.resolve()), path.name)[:1024])
+        with path.open("rb") as stream:
+            data = stream.read(MAX_CAPTURE_SIZE + 1)
+        if len(data) > MAX_CAPTURE_SIZE:
+            checks.add("failed", None, "tshark.input_size", MAX_CAPTURE_SIZE, len(data), "文件大小超出上限")
+            return result
+        completed = subprocess.run([binary, *args], input=data, capture_output=True, timeout=15,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+        stderr = completed.stderr.decode("utf-8", "replace")
+        result.update(exit_code=completed.returncode, stderr=stderr.replace(str(path.resolve()), path.name)[:1024])
         if checks.check(None, "tshark.exit_code", 0, completed.returncode, "检查 tshark 错误输出"):
-            result.update(compare_fields(rows, completed.stdout, checks))
+            result.update(compare_fields(rows, completed.stdout.decode("utf-8", "replace"), checks))
     except (OSError, subprocess.TimeoutExpired):
         checks.add("warning", None, "tshark", "成功运行", "失败或超时", "外部工具未完成", "检查本机 tshark 安装")
     return result

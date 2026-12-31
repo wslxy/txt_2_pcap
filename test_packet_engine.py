@@ -284,7 +284,7 @@ def test_real_tshark_when_installed(path):
     )
     assert result["packet_count"] == len(packets) == 9
     assert {"TCP", "HTTP"} <= set(result["protocols"])
-    assert result["args"][3] == path.name and str(path.parent) not in str(result["args"])
+    assert result["args"][1:4] == ["-n", "-r", "-"] and str(path.parent) not in str(result["args"])
 
 
 def test_tshark_adapter_respects_unavailable_and_parses_output(path, monkeypatch):
@@ -298,7 +298,8 @@ def test_tshark_adapter_respects_unavailable_and_parses_output(path, monkeypatch
         assert kwargs["timeout"] > 0 and not kwargs.get("shell")
         if "--version" in args:
             return CompletedProcess(args, 0, "test version\n", "")
-        assert args[1:4] == ["-n", "-r", str(path.resolve())]
+        assert args[1:4] == ["-n", "-r", "-"]
+        assert kwargs["input"] == path.read_bytes() and str(path) not in args
         output = []
         for row in rows:
             fields = {"frame.number": row["index"], "_ws.col.Protocol": "UDP", "ip.src": row["src"],
@@ -306,7 +307,7 @@ def test_tshark_adapter_respects_unavailable_and_parses_output(path, monkeypatch
                       "ip.dst": row["dst"], "udp.srcport": row["sport"], "udp.dstport": row["dport"],
                       "ip.checksum.status": 1, "udp.checksum.status": 1}
             output.append("\t".join(str(fields.get(f, "")) for f in FIELDS))
-        return CompletedProcess(args, 0, "\n".join(output), "test warning")
+        return CompletedProcess(args, 0, "\n".join(output).encode(), b"test warning")
 
     monkeypatch.setattr(pcap_validation.subprocess, "run", run)
     result = validate_pcap(path, use_tshark=True)
