@@ -277,7 +277,11 @@ def test_real_tshark_when_installed(path):
     packets, _ = encode(path)
     report = validate_pcap(path, use_tshark=True)
     result = report["tshark"]
-    assert report["passed"] and result["exit_code"] == 0
+    failures = [(item["packet"], item["field"], item["expected"], item["actual"])
+                for item in report["checks"] if item["status"] == "failed"]
+    assert report["passed"] and result["exit_code"] == 0, (
+        result["version"], result["exit_code"], result.get("stderr"), failures[:6],
+    )
     assert result["packet_count"] == len(packets) == 9
     assert {"TCP", "HTTP"} <= set(result["protocols"])
     assert result["args"][3] == path.name and str(path.parent) not in str(result["args"])
