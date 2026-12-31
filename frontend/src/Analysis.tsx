@@ -562,6 +562,16 @@ function StreamPane({ side, capture, flow, tab, mode, filter, keyword, go }: Str
 
 export default function Analysis({ projectId }: { projectId: string }) {
   const [params, setParams] = useSearchParams()
+  // Router transitions can be deferred. Compose consecutive edits against the
+  // latest requested selection, even before the first URL has rendered.
+  const pending = useRef(params)
+  useEffect(() => {
+    pending.current = params
+  }, [params])
+  function replaceSelection(next: URLSearchParams) {
+    pending.current = next
+    setParams(next, { replace: true })
+  }
   const tasks = useTasks(projectId)
   const choices = useMemo(
     () => (tasks.data || []).filter((t) => t.kind !== 'batch' && t.downloads.pcap),
@@ -574,11 +584,11 @@ export default function Analysis({ projectId }: { projectId: string }) {
   const [filter, setFilter] = useState<(typeof filters)[number]>('双向')
   const [keyword, setKeyword] = useState('')
   function change(key: string, value: string, ...clear: string[]) {
-    const next = new URLSearchParams(params)
+    const next = new URLSearchParams(pending.current)
     clear.forEach((k) => next.delete(k))
     if (value) next.set(key, value)
     else next.delete(key)
-    setParams(next, { replace: true })
+    replaceSelection(next)
   }
   const query = new URLSearchParams({ project_id: projectId, left })
   if (right) query.set('right', right)
@@ -630,7 +640,7 @@ export default function Analysis({ projectId }: { projectId: string }) {
               <button
                 type="button"
                 className="btn small"
-                onClick={() => setParams({ task: choices[1].id, right: choices[0].id }, { replace: true })}
+                onClick={() => replaceSelection(new URLSearchParams({ task: choices[1].id, right: choices[0].id }))}
               >
                 对比最近两份
               </button>

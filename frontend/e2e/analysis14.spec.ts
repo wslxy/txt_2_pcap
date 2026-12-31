@@ -83,3 +83,28 @@ test('当前页按字面查找、限定高亮数量并只复制所选方向', as
   await page.reload()
   await expect(query).toHaveValue('')
 })
+
+test('移动端连续选择两个抓包时保留双方选择和对比结果', async ({ page, request }) => {
+  const a = await sample(request, '快速选择 A', {})
+  const b = await sample(request, '快速选择 B', { separate_fin_acks: true })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/#/analysis')
+  await page.getByRole('button', { name: '跳过指导' }).click()
+  const first = page.getByLabel('抓包 A', { exact: true })
+  const second = page.getByLabel('抓包 B', { exact: true })
+  await expect(second).toBeVisible()
+  // Both events arrive before the router has committed its first transition.
+  await page.evaluate(([left, right]) => {
+    for (const [side, value] of [['A', left], ['B', right]]) {
+      const picker = document.querySelector<HTMLSelectElement>('select[aria-label="抓包 ' + side + '"]')!
+      picker.value = value
+      picker.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+  }, [a, b])
+  await expect(first).toHaveValue(a)
+  await expect(second).toHaveValue(b)
+  await expect(page.getByText('会话载荷一致', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(first).toHaveValue(a)
+  await expect(second).toHaveValue(b)
+})
