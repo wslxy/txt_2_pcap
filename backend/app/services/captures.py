@@ -17,17 +17,11 @@ from pcap_validation import report_markdown, validate_pcap
 
 from ..schemas import Scenario, merge_session
 from ..store import APIError, Store, atomic_bytes, public_task
+from .capture_io import verified_capture
 from .reports import write_report
 from .previews import PreviewCache
 
 SOURCE_NAMES = {"source.pcap", "source.pcapng"}
-
-
-def generation_snapshot(task: dict) -> SessionSpec:
-    spec = SessionSpec.from_snapshot(task["input_snapshot"])
-    if spec.seed is None or spec.seed != task["random_seed"] or spec.start_time is None:
-        raise ValueError("生成任务的随机种子或起始时间缺失或不一致")
-    return spec
 
 
 def upload_metadata(data: bytes) -> dict:
@@ -168,7 +162,9 @@ def _publish(store: Store, task: dict, path: Path, report: dict) -> dict:
         protocols = {str(packet["protocol"]).lower() for packet in packets}
         protocol = next((p for p in ("http", "mqtt", "modbus", "dns", "tcp", "udp", "icmp", "arp")
                          if p in protocols), "pcap")
+    capture_sha256 = None
     if passed or task["kind"] == "validate":
+        capture_sha256 = verified_capture(task, path)[1]
         publish["pcap"] = path.name
     else:
         path.unlink(missing_ok=True)
@@ -177,7 +173,7 @@ def _publish(store: Store, task: dict, path: Path, report: dict) -> dict:
         task_id, publish=publish, status="success" if passed else "failed", report=report, packets=packets,
         packet_count=report["packet_count"], protocol=protocol, validation_status=report["status"],
         wire_status=report["wire_status"], semantic_status=report["semantic_status"],
-        sensitive_categories=sorted(sensitive),
+        sensitive_categories=sorted(sensitive), capture_sha256=capture_sha256,
         filename=path.name if path.exists() else None,
         error_code=None if passed else "VALIDATION_FAILED",
         error_message=None if passed else "PCAP 验证未通过，请查看检查项",
@@ -196,6 +192,8 @@ def _process(store: Store, task: dict, source: bytes | list, spec: SessionSpec |
             atomic_bytes(path, source)
         else:
             write_pcap(path, source)
+            # Reject a replacement between writing, independent validation and publication.
+            task = {**task, "capture_sha256": verified_capture(task, path)[1]}
         store.log(task_id, "开始读取 PCAP 并校验包结构和协议字段")
         report = validate_pcap(path, expected=spec, use_tshark=tshark)
         with publication() as allowed:

@@ -247,6 +247,43 @@ function downloadName(response: Response, fallback: string) {
   return name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/[. ]+$/, '') || 'download'
 }
 
+/** Deliver the exact bytes received. Studio capture endpoints also signpost the expected SHA-256. */
+export async function saveDownload(response: Response, fallback: string, expectedPackets?: number) {
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw new ApiError(data?.message || '下载失败，请稍后重试。', data?.code || 'DOWNLOAD_FAILED')
+  }
+  const mime = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+  const expected = response.headers.get('X-Capture-SHA256')
+  if (mime === 'text/html') {
+    throw new ApiError('下载地址返回了网页，请检查本地服务。', 'INVALID_DOWNLOAD')
+  }
+  if (
+    expectedPackets !== undefined &&
+    (!expected ||
+      Number(response.headers.get('X-Packet-Count')) !== expectedPackets ||
+      (mime !== 'application/vnd.tcpdump.pcap' && mime !== 'application/x-pcapng'))
+  ) {
+    throw new ApiError('返回的抓包格式或包数与选择不一致，已中止下载。', 'INVALID_SUBSET')
+  }
+  const blob = await response.blob()
+  if (expected && crypto.subtle) {
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))
+    const actual = Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('')
+    if (actual !== expected)
+      throw new ApiError('文件下载不完整，SHA-256 校验失败，请重试。', 'INVALID_DIGEST')
+  }
+  const objectUrl = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = objectUrl
+  link.download = downloadName(response, fallback)
+  try {
+    link.click()
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+  }
+}
+
 export function SafeDownload({
   href,
   filename,
@@ -269,24 +306,7 @@ export function SafeDownload({
     setBusy(true)
     try {
       const response = await fetch(apiUrl(href), { signal: AbortSignal.timeout(120000) })
-      if (!response.ok) {
-        const data = await response.json().catch(() => null)
-        throw new ApiError(data?.message || '下载失败，请稍后重试。', data?.code || 'DOWNLOAD_FAILED')
-      }
-      if (response.headers.get('Content-Type')?.startsWith('text/html')) {
-        throw new ApiError('下载地址返回了网页，请检查本地服务。', 'INVALID_DOWNLOAD')
-      }
-      const name = downloadName(response, filename || 'download')
-      const blob = await response.blob()
-      const objectUrl = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = objectUrl
-      link.download = name
-      try {
-        link.click()
-      } finally {
-        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
-      }
+      await saveDownload(response, filename || 'download')
     } catch (reason) {
       setError(reason instanceof ApiError ? reason : new Error('下载中断，请检查本地服务后重试。'))
     } finally {

@@ -69,9 +69,9 @@ const steps: OnboardingStep[] = [
   },
   {
     title: '验证已有 PCAP',
-    description: '把 PCAP 或 PCAPNG 拖入验证中心，点击「开始验证」。',
+    description: '可一次拖入多份 PCAP 或 PCAPNG，按顺序验证。',
     detail:
-      '查看失败和未检查项，点击包号定位。打开「会话与对比」，选择两次生成或验证任务，比较文件、TCP 数据流及 HTTP 消息。',
+      '点击报告中的包号定位问题，在时间线选择「选包导出」。打开「会话与对比」可以跨页查找文本和 HEX 字节，比较两份抓包的 TCP 数据流及 HTTP 消息。',
     icon: ShieldCheck,
     route: '/validate',
     action: '打开 PCAP 验证',

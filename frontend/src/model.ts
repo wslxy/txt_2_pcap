@@ -264,6 +264,7 @@ export const statusNames = {
 export const kindNames = { generate: '生成', validate: '验证', batch: '批量' }
 export interface Task {
   id: string
+  capture_sha256?: string | null
   project_id: string
   template_id: string | null
   kind: keyof typeof kindNames

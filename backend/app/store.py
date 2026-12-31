@@ -367,6 +367,14 @@ class Store:
                 rows = db.execute("SELECT summary FROM tasks WHERE project_id=? ORDER BY rowid DESC", (project_id,))
             return [json.loads(row[0]) for row in rows]
 
+    def task_summary(self, task_id: str) -> dict:
+        """Read the existing lightweight row without loading any snapshots or report files."""
+        with self.connect() as db:
+            row = db.execute("SELECT summary FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            raise APIError(404, "NOT_FOUND", "任务不存在")
+        return json.loads(row[0])
+
     def get_task(self, task_id: str, *, include_report=True) -> dict:
         with self.connect() as db:
             task = self._read(db, "tasks", task_id)

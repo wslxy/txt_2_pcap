@@ -20,6 +20,7 @@ import { Dashboard, TaskList } from './Dashboard'
 import Onboarding, { ONBOARDING_STORAGE_KEY } from './Onboarding'
 import AppErrorBoundary from './AppErrorBoundary'
 import { safeGet, safeSet } from './storage'
+import { version as uiVersion } from '../package.json'
 
 const Builder = lazy(() => import('./Builder'))
 const Analysis = lazy(() => import('./Analysis'))
@@ -203,6 +204,17 @@ export default function App() {
         </button>
       </aside>
       <main key={projectId} inert={expanded || onboardingOpen}>
+        {health.data?.version && health.data.version !== uiVersion && (
+          <div className="scope-note row disk-warning" role="alert">
+            <span>
+              当前页面为 {uiVersion}，本地服务为 {health.data.version}。部分功能可能不可用。
+              请先保存草稿，刷新页面。若提示仍在，请使用相同版本的服务和页面。
+            </span>
+            <button className="btn small" disabled={health.isFetching} onClick={() => health.refetch()}>
+              重新检查版本
+            </button>
+          </div>
+        )}
         {lowDisk && (
           <div className="scope-note row disk-warning" role="alert">
             <span>磁盘空间不足，已暂停接收新任务。请先导出需要保留的项目，再清理历史。</span>

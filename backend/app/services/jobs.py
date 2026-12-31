@@ -9,7 +9,8 @@ from contextlib import contextmanager
 from packet_engine import SessionSpec, build_packets
 from ..schemas import Scenario
 from ..store import APIError, Store, public_task
-from .captures import _process, create_capture_task, generation_snapshot, read_upload, resolve_scenario
+from .capture_io import generation_snapshot
+from .captures import _process, create_capture_task, read_upload, resolve_scenario
 
 
 class _Job:

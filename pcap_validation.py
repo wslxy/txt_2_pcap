@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from io import BytesIO
 from ipaddress import ip_address
 import html
 import os
@@ -173,12 +174,12 @@ def _loopback_header(raw: bytes, number: int, endian: str, checks: _Checks) -> d
             "byte_order": "little" if order == "<" else "big"}
 
 
-def _records(path: Path, checks: _Checks):
-    size = path.stat().st_size
+def _records(path: Path | bytes, checks: _Checks):
+    size = len(path) if isinstance(path, bytes) else path.stat().st_size
     if not checks.check(None, "pcap.size", f"24..{MAX_CAPTURE_SIZE}", size,
                         "选择完整的 PCAP 文件或分割大型文件", valid=24 <= size <= MAX_CAPTURE_SIZE):
         return
-    with path.open("rb") as source:
+    with (BytesIO(path) if isinstance(path, bytes) else path.open("rb")) as source:
         header = source.read(24)
         magic = header[:4]
         if magic == PCAPNG:

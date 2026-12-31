@@ -6,10 +6,13 @@ import { upload } from './api'
 import type { TaskDetail } from './model'
 import { Downloads, Failure, Status, TsharkOption } from './ui'
 import Timeline from './Timeline'
+import MultiValidate, { fileLimit, selectionError } from './MultiValidate'
 
 export default function Validate({ projectId }: { projectId: string }) {
   const input = useRef<HTMLInputElement>(null)
-  const [file, setFile] = useState<File>()
+  const [files, setFiles] = useState<File[]>([])
+  const [selection, setSelection] = useState(0)
+  const [queueBusy, setQueueBusy] = useState(false)
   const [error, setError] = useState('')
   const [tshark, setTshark] = useState(false)
   const [dragging, setDragging] = useState(false)
@@ -19,11 +22,16 @@ export default function Validate({ projectId }: { projectId: string }) {
       file,
     ),
   )
-  function select(file: File | undefined) {
-    if (!file || validate.isPending) return
+  const multiple = files.length > 1
+  const file = multiple ? undefined : files[0]
+  const busy = validate.isPending || queueBusy
+  function select(list: FileList | null) {
+    if (!list?.length || busy) return
+    const message = selectionError(list)
     validate.reset()
-    setFile(file)
-    setError(file.size > 16 * 1024 * 1024 ? '文件大小超出 16 MiB 上限，请分割后再验证。' : '')
+    setSelection((id) => id + 1)
+    setFiles(message ? [] : Array.from(list))
+    setError(message)
   }
   const task = validate.data
   return (
@@ -38,8 +46,8 @@ export default function Validate({ projectId }: { projectId: string }) {
       <section className="panel panel-body stack">
         <button
           type="button"
-          className={'drop-zone' + (dragging ? ' dragging' : '')}
-          disabled={validate.isPending}
+          className={'drop-zone' + (dragging ? ' dragging' : '') + (multiple ? ' multi-drop' : '')}
+          disabled={busy}
           onClick={() => input.current?.click()}
           onDragOver={(e) => {
             e.preventDefault()
@@ -49,47 +57,69 @@ export default function Validate({ projectId }: { projectId: string }) {
           onDrop={(e) => {
             e.preventDefault()
             setDragging(false)
-            select(e.dataTransfer.files[0])
+            select(e.dataTransfer.files)
           }}
         >
           <FileUp />
-          <strong>{file ? file.name : '选择或拖入 PCAP 文件'}</strong>
+          <strong>
+            {multiple ? '已选 ' + files.length + ' 份抓包' : file?.name || '选择或拖入 PCAP 文件'}
+          </strong>
           <span className="muted">
-            {file
-              ? file.size.toLocaleString() + ' 字节 · 点击重新选择'
+            {files.length
+              ? files.reduce((size, item) => size + item.size, 0).toLocaleString() +
+                ' 字节' +
+                (busy ? '' : ' · 点击重新选择')
               : 'PCAP 支持 Ethernet 和回环链路（NULL / LOOP），PCAPNG 仅支持 Ethernet'}
           </span>
-          <span className="muted">最大 16 MiB，最多 5,000 个包。验证结果和抓包特征无法证明文件来源。</span>
+          {!multiple && (
+            <span className="muted">
+              一次最多 {fileLimit} 份、合计 64 MiB。单份最大 16 MiB、5,000
+              个包。验证结果和抓包特征无法证明文件来源。
+            </span>
+          )}
         </button>
         <input
           hidden
           ref={input}
           type="file"
+          multiple
           accept=".pcap,.cap,.pcapng"
           onChange={(e) => {
-            select(e.target.files?.[0])
+            select(e.target.files)
             e.target.value = ''
           }}
         />
-        <div className="row validation-bar">
-          <TsharkOption
-            checked={tshark}
-            change={(value) => {
-              if (validate.isPending) return
-              setTshark(value)
-              validate.reset()
-            }}
+        {multiple ? (
+          <MultiValidate
+            key={selection}
+            files={files}
+            projectId={projectId}
+            tshark={tshark}
+            setTshark={setTshark}
+            busy={queueBusy}
+            setBusy={setQueueBusy}
           />
-          <button
-            type="button"
-            className="btn primary"
-            disabled={!!error || !file || validate.isPending}
-            onClick={() => file && validate.mutate(file)}
-          >
-            <ShieldCheck />
-            {validate.isPending ? '验证中…' : '开始验证'}
-          </button>
-        </div>
+        ) : (
+          <div className="row validation-bar">
+            <TsharkOption
+              checked={tshark}
+              change={(value) => {
+                if (validate.isPending) return
+                setTshark(value)
+                validate.reset()
+              }}
+            />
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!!error || !file || validate.isPending}
+              onClick={() => file && validate.mutate(file)}
+            >
+              <ShieldCheck />
+              {validate.isPending ? '验证中…' : '开始验证'}
+            </button>
+          </div>
+        )}
         {validate.cancel && (
           <button className="btn danger" onClick={validate.cancel}>
             取消验证
@@ -119,6 +149,7 @@ export default function Validate({ projectId }: { projectId: string }) {
             <Timeline
               key={task.id}
               taskId={task.compact ? task.id : undefined}
+              subset={task.downloads.pcap ? { taskId: task.id, projectId } : undefined}
               packets={task.packets}
               report={task.report}
               showReport

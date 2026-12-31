@@ -476,6 +476,7 @@ function Editor({ projectId, project, draft }: BuilderProps & { draft: Draft }) 
             <Timeline
               key={task?.id || 'preview'}
               taskId={task?.compact && task.report ? task.id : undefined}
+              subset={task?.downloads.pcap && task.report ? { taskId: task.id, projectId } : undefined}
               previewId={task?.report ? undefined : preview.preview_id}
               refreshPreview={() => refresh(false, preview.scenario)}
               packets={task?.report ? task.packets : preview.packets}

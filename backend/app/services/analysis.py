@@ -8,21 +8,45 @@ import threading
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from itertools import zip_longest
+from typing import Literal
 
 from fastapi import APIRouter, Query
+from pydantic import Field
 from scapy.error import Scapy_Exception
 
-from capture_formats import MAX_CAPTURE_SIZE
-from ipv4_reassembly import Fragments
+from ipv4_reassembly import FragmentSource, Fragments
 from packet_engine import MASK32, MAX_PACKETS
 from pcap_validation import (
     _Checks, _decode_frame, _flow_key, _message_end, _opening_syn, _reassemble,
     _records, _sequence_delta, _summary, _verify_frame,
 )
+from ..schemas import Name, RequestModel
 from ..store import APIError, Store
+from .capture_io import verified_capture
 
 PAGE_SIZE = 64 * 1024
 DIRECTIONS = ("c2s", "s2c")
+SEARCH_BYTES = 256
+SEARCH_LIMIT = 100
+
+
+class StreamSearch(RequestModel):
+    project_id: Name = "default"
+    task_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    flow: int = Field(ge=1, le=MAX_PACKETS, strict=True)
+    direction: Literal["both", "c2s", "s2c"] = "both"
+    mode: Literal["utf8", "hex"] = "utf8"
+    query: str = Field(min_length=1, max_length=1024, repr=False)
+
+    def needle(self) -> bytes:
+        try:
+            data = bytes.fromhex(self.query) if self.mode == "hex" else self.query.encode("utf-8")
+        except ValueError as exc:
+            raise APIError(422, "INVALID_SEARCH", "请提供有效的 UTF-8 文本或成对的十六进制字节") from exc
+        if not 1 <= len(data) <= SEARCH_BYTES:
+            raise APIError(422, "INVALID_SEARCH", f"请查找 1 至 {SEARCH_BYTES} 字节的内容")
+        return data
 
 
 @dataclass
@@ -31,10 +55,15 @@ class _Stream:
     # Exclusive byte ends and the original frame responsible for each new range.
     ends: list[int]
     packets: list[int]
+    # UDP datagrams, unlike original IP fragments, are search/comparison boundaries.
+    datagram_ends: list[int] = field(default_factory=list)
 
     def packet(self, offset: int) -> int | None:
         index = bisect_right(self.ends, offset)
         return self.packets[index] if index < len(self.ends) else None
+
+    def sources(self, start: int, last: int) -> list[int]:
+        return self.packets[bisect_right(self.ends, start):bisect_right(self.ends, last) + 1]
 
     def _continuation(self, offset: int) -> int:
         # Complete a valid UTF-8 character on its starting page, without moving
@@ -73,7 +102,7 @@ class _Flow:
     reset: bool = False
     application: str | None = None
 
-    def add(self, row: dict, payload: bytes) -> None:
+    def add(self, row: dict, payload: bytes, parts: tuple[FragmentSource, ...]) -> None:
         reverse = (row["src"], row["sport"]) != (self.first["src"], self.first["sport"])
         flags = row["flags"]
         if row["protocol"] in {"HTTP", "DNS"}:
@@ -83,12 +112,30 @@ class _Flow:
         if "F" in flags:
             self.fin.add(reverse)
         self.reset |= "R" in flags
+        frame = {"index": row["index"], "direction": DIRECTIONS[reverse], "flags": flags,
+                 "length": len(payload), "seq": row["seq"], "ack": row["ack"], "ns": row["timestamp_ns"]}
+        if parts:
+            # The reassembly completion frame need not contain any specific payload byte.
+            # Keep frames in capture order and map byte ownership separately in IP order.
+            header = row["layers"]["Fragment"]["reassembled_bytes"] - len(payload)
+            ranges = []
+            for part in parts:
+                start, end = max(0, part.start - header), max(0, part.end - header)
+                item = {**frame, "index": part.index, "ns": part.timestamp_ns, "length": end - start,
+                        "fragment_offset": part.start, "fragment_payload_start": start,
+                        "fragment_payload_end": end, "duplicate": part.duplicate}
+                if part.start or part.end < header:
+                    item.update(flags="", seq=None, ack=None)
+                self.frames.append(item)
+                if end > start and not part.duplicate:
+                    ranges.append((end, part.index))
+            ranges.sort()
+        else:
+            ranges = [(len(payload), row["index"])]
+            self.frames.append(frame)
         if payload or self.transport == "UDP":
             seq = (row["seq"] + int("S" in flags)) & MASK32 if self.transport == "TCP" else None
-            self.chunks[reverse].append(({"index": row["index"], "seq": seq}, payload))
-        self.frames.append({"index": row["index"], "direction": DIRECTIONS[reverse], "flags": flags,
-                            "length": len(payload), "seq": row["seq"], "ack": row["ack"],
-                            "ns": int(row["timestamp_ns"]) if row.get("timestamp_ns") is not None else None})
+            self.chunks[reverse].append(({"index": row["index"], "seq": seq, "ranges": ranges}, payload))
 
     def overview(self) -> dict:
         first, last = self.frames[0], self.frames[-1]
@@ -112,7 +159,15 @@ class _Flow:
         chunks = self.chunks[reverse]
         if not chunks:
             return _Stream(b"", [], [])
-        ends, packets = [], []
+        ends, packets, datagrams = [], [], []
+
+        def append_ranges(row: dict, offset: int) -> None:
+            for boundary, packet in row["ranges"]:
+                end = offset + boundary
+                if not ends or end > ends[-1]:
+                    ends.append(end)
+                    packets.append(packet)
+
         if self.transport == "TCP":
             checks = _Checks()
             content = _reassemble(chunks, self.starts[reverse], checks)
@@ -123,49 +178,58 @@ class _Flow:
             anchor = chunks[0][0]["seq"]
             ordered = sorted(chunks, key=lambda part: _sequence_delta(part[0]["seq"], anchor))
             origin = ordered[0][0]["seq"]
-            for row, chunk in ordered:
-                end = _sequence_delta(row["seq"], origin) + len(chunk)
-                if not ends or end > ends[-1]:
-                    ends.append(end)
-                    packets.append(row["index"])
+            for row, _ in ordered:
+                append_ranges(row, _sequence_delta(row["seq"], origin))
         else:
             content = b"".join(data for _, data in chunks)
             for row, chunk in chunks:
-                ends.append((ends[-1] if ends else 0) + len(chunk))
-                packets.append(row["index"])
-        return _Stream(content, ends, packets)
+                offset = datagrams[-1] if datagrams else 0
+                append_ranges(row, offset)
+                datagrams.append(offset + len(chunk))
+        return _Stream(content, ends, packets, datagrams)
 
 
-def _read(store: Store, task_id: str, project_id: str) -> tuple[dict, list[_Flow]]:
+def _read(store: Store, task_id: str, project_id: str, expected: str | None = None) -> tuple[dict, list[_Flow]]:
     task = store.get_task(task_id, include_report=False)
     if task["project_id"] != project_id:
         raise APIError(404, "NOT_FOUND", "该项目中没有此任务")
     if task["kind"] not in {"generate", "validate"} or "pcap" not in task["files"]:
         raise APIError(409, "NO_CAPTURE", "请选择有可下载抓包的单次生成或验证任务")
     path = store.download_path(task, "pcap")
-    if path.stat().st_size > MAX_CAPTURE_SIZE:
-        raise APIError(413, "FILE_TOO_LARGE", "单个抓包文件上限为 16 MiB")
-    with path.open("rb") as source:
-        digest = hashlib.sha256(source.read(MAX_CAPTURE_SIZE + 1)).hexdigest()
-    original = task["input_snapshot"].get("source_sha256")
-    if original and digest != original:
-        raise APIError(409, "SOURCE_CORRUPT", "抓包与上传原件的摘要不一致，请重新上传")
-    checks, fragments = _Checks(), Fragments()
+    data, digest = verified_capture(task, path)
+    if expected is not None and digest != expected:
+        raise APIError(409, "CAPTURE_CHANGED", "抓包与当前页面的摘要不一致，请刷新后重新选择")
+    checks, fragments = _Checks(), Fragments(track_sources=True)
     flows, active = [], {}
-    missing = 0
+    decoded = []
+    unmapped_fragments = 0
     count = 0
     try:
-        for count, stamp, raw, metadata in _records(path, checks):
+        for count, stamp, raw, metadata in _records(data, checks):
             loopback = metadata if checks.linktype in (0, 108) else None
             row = _summary(count, stamp, stamp, raw, _decode_frame(raw, loopback), loopback, include_dump=False)
             if metadata and not loopback:
                 row["layers"]["PCAPNG"] = metadata
             row["timestamp_ns"] = checks.timestamps_ns.get(count)
             payload = _verify_frame(raw, row, checks, fragments)
+            ip = row["layers"].get("IPv4", {})
+            fragmented = "Fragment" in row["layers"] or ip.get("fragment_offset") or "MF" in ip.get("flags", "")
+            if fragmented or any(e["type"] == "Fragment" and (e.get("offset") or e.get("more"))
+                                 for e in row["layers"].get("IPv6", {}).get("extensions", [])):
+                unmapped_fragments += 1
             key = _flow_key(row)
             if payload is None or key[0] not in {"TCP", "UDP", "ICMP", "ARP"}:
-                missing += 1
                 continue
+            parts = fragments.completed if fragmented else ()
+            if fragmented and not parts:
+                # A conflicting overlap can complete a datagram from the remaining
+                # segments. Never present those bytes as an unambiguous original.
+                continue
+            unmapped_fragments -= len(parts)
+            decoded.append((parts[0].index if parts else count, key, row, payload, parts))
+
+        # An interleaved datagram can finish after the next message in the flow.
+        for _, key, row, payload, parts in sorted(decoded, key=lambda item: item[0]):
             if key[0] == "ICMP":
                 key += (row["layers"]["ICMP"].get("id"),)
             flow = active.get(key)
@@ -178,20 +242,28 @@ def _read(store: Store, task_id: str, project_id: str) -> tuple[dict, list[_Flow
                 flow = _Flow(len(flows) + 1, key[0], row)
                 flows.append(flow)
                 active[key] = flow
-            flow.add(row, payload)
+            flow.add(row, payload, parts)
     except (ValueError, TypeError, AttributeError, IndexError, KeyError, struct.error,
             RecursionError, Scapy_Exception, OverflowError, OSError) as exc:
         raise APIError(422, "INVALID_CAPTURE", "无法读取完整数据包，请查看原任务的校验结果") from exc
     fragments.finish(checks)
     if not flows:
+        if unmapped_fragments:
+            raise APIError(422, "UNMAPPED_FRAGMENTS", "分片缺失、冲突或暂不支持，无法定位原始包，请查看任务时间线")
         raise APIError(422, "NO_SESSIONS", "该文件没有可识别的会话，请查看原任务的校验结果")
+    for flow in flows:
+        flow.frames.sort(key=lambda frame: frame["index"])
     warnings = []
+    missing = count - sum(len(flow.frames) for flow in flows) - unmapped_fragments
+    if unmapped_fragments:
+        warnings.append(f"{unmapped_fragments} 个分片无法可靠定位，已排除并停用会话预选，请在任务时间线核对。")
     if missing:
-        warnings.append(f"{missing} 个分片或无法解析的帧未单独列入会话，完整分片归入重组完成包。")
+        warnings.append(f"{missing} 个无法解析的帧未列入会话。")
     if task["status"] != "success" or checks.counts["failed"] or checks.unchecked.intersection({"ip.fragment", "ip.protocol"}):
         warnings.append("抓包缺失、含未解析的协议或校验未通过，仅展示已捕获内容。")
     return {"task_id": task_id, "sha256": digest, "format": checks.format, "packet_count": count,
             "flows": [item.overview() for item in flows], "warnings": warnings,
+            "subset_ready": not unmapped_fragments,
             "link_type": {0: "NULL", 108: "LOOP", 1: "Ethernet"}[checks.linktype]}, flows
 
 
@@ -270,7 +342,7 @@ def _select(info: dict, flows: list[_Flow], choice: int | None, page: int) -> li
         if flow.transport == "TCP":
             side = item["direction"] == "s2c"
             for key, base in (("seq", flow.starts[side]), ("ack", flow.starts[not side])):
-                if key == "ack" and "A" not in item["flags"]:
+                if item[key] is None or (key == "ack" and "A" not in item["flags"]):
                     item[key] = None
                 elif base is not None:
                     item[key] = (item[key] - base + 1) & MASK32
@@ -323,8 +395,8 @@ def _compare(a: dict, b: dict, left: list[_Stream] | None, right: list[_Stream] 
         return result
     for side, (src, dst) in enumerate(zip(left, right)):
         offset = _mismatch(src.data, dst.data)
-        if first["transport"] == "UDP" and src.ends != dst.ends:
-            boundary = next(min(v for v in pair if v is not None) for pair in zip_longest(src.ends, dst.ends)
+        if first["transport"] == "UDP" and src.datagram_ends != dst.datagram_ends:
+            boundary = next(min(v for v in pair if v is not None) for pair in zip_longest(src.datagram_ends, dst.datagram_ends)
                             if pair[0] != pair[1])
             offset = min(boundary, offset) if offset is not None else boundary
         result["directions"].append({"direction": DIRECTIONS[side], "offset": offset,
@@ -353,8 +425,53 @@ def _compare(a: dict, b: dict, left: list[_Stream] | None, right: list[_Stream] 
     return result
 
 
+def _stream_hits(stream: _Stream, needle: bytes, datagrams: bool):
+    """Match literal bytes including overlapping hits. Never join two UDP datagrams."""
+    start = 0
+    for end in stream.datagram_ends if datagrams else [len(stream.data)]:
+        while (offset := stream.data.find(needle, start, end)) >= 0:
+            last = offset + len(needle) - 1
+            yield {"offset": offset, "end": last + 1, "page": 1 + offset // PAGE_SIZE,
+                   "end_page": 1 + last // PAGE_SIZE, "packet": stream.packet(offset),
+                   "end_packet": stream.packet(last), "packets": stream.sources(offset, last)}
+            start = offset + 1
+        start = end
+
+
+def _search(flow: _Flow, direction: str, needle: bytes, warnings: list[str]) -> dict:
+    if flow.transport not in {"TCP", "UDP"}:
+        raise APIError(422, "UNSUPPORTED_STREAM", "全流查找仅支持 TCP 或 UDP 会话")
+    hits, truncated, unavailable = [], [], []
+    searched = 0
+    for side, name in enumerate(DIRECTIONS):
+        if direction not in ("both", name):
+            continue
+        stream = flow.assemble(side, warnings)
+        if flow.transport == "TCP" and not stream.data and flow.chunks[side]:
+            unavailable.append(name)
+            continue
+        searched += len(stream.data)
+        for i, hit in enumerate(_stream_hits(stream, needle, flow.transport == "UDP")):
+            if i >= SEARCH_LIMIT:
+                truncated.append(name)
+                break
+            hits.append({"direction": name, **hit})
+    return {"matches": hits, "truncated": truncated, "unavailable": unavailable,
+            "limit_per_direction": SEARCH_LIMIT, "stream_bytes": searched, "warnings": warnings}
+
+
 def register_analysis(api: APIRouter, store: Store) -> None:
     slots = threading.BoundedSemaphore(2)
+
+    @api.post("/analysis/search")
+    def search(body: StreamSearch):
+        """Search one pinned capture. Only offsets and packet positions leave this handler."""
+        needle = body.needle()
+        with slots, store.hold_files(body.task_id):
+            info, flows = _read(store, body.task_id, body.project_id, body.sha256)
+            if body.flow > len(flows):
+                raise APIError(404, "FLOW_NOT_FOUND", "会话不存在，请重新选择")
+            return _search(flows[body.flow - 1], body.direction, needle, info["warnings"])
 
     @api.get("/analysis")
     def analyze(left: str = Query(pattern=r"^[0-9a-f]{32}$"), right: str | None = Query(None, pattern=r"^[0-9a-f]{32}$"),

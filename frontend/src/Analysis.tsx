@@ -1,18 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
-import {
-  ArrowLeftRight,
-  ArrowRight,
-  ChevronLeft,
-  ChevronRight,
-  Copy,
-  FileUp,
-  Network,
-  Search,
-} from 'lucide-react'
+import { ArrowLeftRight, ArrowRight, ChevronLeft, ChevronRight, Copy, FileUp, Network } from 'lucide-react'
 import { request, useTasks } from './api'
 import { dateTime, type Task } from './model'
+import StreamSearch, { type StreamHit } from './StreamSearch'
 import { Failure, Loading, Tabs } from './ui'
 import './analysis.css'
 
@@ -40,6 +32,8 @@ interface Flow {
 }
 interface Frame {
   index: number
+  fragment_offset?: number
+  duplicate?: boolean
   direction: Direction
   relative_ms: number | null
   flags: string
@@ -49,6 +43,7 @@ interface Frame {
 }
 interface Stream {
   length: number
+  offset: number
   hex: string
   utf8_skip: number
   utf8_tail: string
@@ -71,6 +66,7 @@ interface Selected extends Flow {
 }
 interface Capture {
   task_id: string
+  subset_ready: boolean
   packet_count: number
   format: string
   link_type: string
@@ -346,10 +342,37 @@ function decode(stream: Stream, mode: (typeof display)[number]) {
   const bytes = Uint8Array.from(hex.match(/../g) ?? [], (v) => parseInt(v, 16))
   if (mode === 'ASCII')
     return Array.from(bytes, (n) => (n >= 32 && n <= 126 ? String.fromCharCode(n) : '.')).join('')
-  return new TextDecoder().decode(bytes)
+  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes)
 }
 
 const markLimit = 100
+
+function markBytes(stream: Stream, text: string, mode: (typeof display)[number], hit: StreamHit) {
+  // UTF-8 assigns a character spanning pages to the page containing its first byte.
+  const utf8 = mode === 'UTF-8'
+  const raw = utf8 ? stream.hex.slice(stream.utf8_skip * 2) + stream.utf8_tail : stream.hex
+  const base = stream.offset + (utf8 ? stream.utf8_skip : 0)
+  let start = Math.max(hit.offset - base, 0)
+  let end = Math.min(hit.end - base, raw.length / 2)
+  if (start >= end) return text
+  if (utf8) {
+    const bytes = Uint8Array.from(raw.match(/../g) ?? [], (v) => parseInt(v, 16))
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+    start = decoder.decode(bytes.subarray(0, start)).length
+    end = decoder.decode(bytes.subarray(0, end)).length
+  } else if (mode === 'HEX') {
+    // Both a space between octets and a newline every 16 bytes use one character.
+    start *= 3
+    end = end * 3 - 1
+  }
+  return (
+    <>
+      {text.slice(0, start)}
+      <mark>{text.slice(start, end)}</mark>
+      {text.slice(end)}
+    </>
+  )
+}
 
 function findText(text: string, keyword: string) {
   if (!keyword) return { count: 0, parts: text }
@@ -373,6 +396,7 @@ function Payload({
   label,
   task,
   keyword,
+  hit,
   mode,
 }: {
   stream: Stream
@@ -380,18 +404,22 @@ function Payload({
   label: string
   task: string
   keyword: string
+  hit?: StreamHit
   mode: (typeof display)[number]
 }) {
   const pre = useRef<HTMLPreElement>(null)
   const [copied, setCopied] = useState<'done' | 'manual' | 'busy' | null>(null)
   const text = useMemo(() => decode(stream, mode), [stream, mode])
-  const { count, parts } = useMemo(() => findText(text, keyword), [text, keyword])
+  const { count, parts } = useMemo(
+    () => (hit ? { count: 0, parts: markBytes(stream, text, mode, hit) } : findText(text, keyword)),
+    [hit, stream, text, mode, keyword],
+  )
   useEffect(() => {
     const box = pre.current
     const first = box?.querySelector('mark')
     if (box && first)
       box.scrollTop += first.getBoundingClientRect().top - box.getBoundingClientRect().top - 12
-  }, [keyword, text])
+  }, [keyword, text, hit])
   useEffect(() => {
     if (copied !== 'done') return
     const timer = setTimeout(() => setCopied(null), 2500)
@@ -449,10 +477,11 @@ interface StreamProps {
   tab: (typeof tabs)[number]
   mode: (typeof display)[number]
   keyword: string
+  hit?: StreamHit
   filter: (typeof filters)[number]
   go: (page: number) => void
 }
-function StreamPane({ side, capture, flow, tab, mode, filter, keyword, go }: StreamProps) {
+function StreamPane({ side, capture, flow, tab, mode, filter, keyword, hit, go }: StreamProps) {
   const [limit, setLimit] = useState(100)
   const packets = flow.frames.filter((p) => filter === '双向' || direction[p.direction] === filter)
   const link = (n: number | null) => <PacketLink task={capture.task_id} packet={n} />
@@ -464,6 +493,16 @@ function StreamPane({ side, capture, flow, tab, mode, filter, keyword, go }: Str
         <strong>
           {flow.application || flow.transport} · 会话 {flow.id}
         </strong>
+        {!!packets.length && capture.subset_ready && (
+          <Link
+            className="link"
+            to={'/tasks/' + capture.task_id}
+            state={{ subsetTask: capture.task_id, packetNumbers: packets.map((p) => p.index) }}
+            title="预选当前方向的全部原包，包括已重组数据报的原始分片"
+          >
+            选包导出
+          </Link>
+        )}
       </div>
       {tab === '追踪数据流' && (
         <>
@@ -502,6 +541,7 @@ function StreamPane({ side, capture, flow, tab, mode, filter, keyword, go }: Str
                 task={capture.task_id}
                 mode={mode}
                 keyword={keyword}
+                hit={hit && direction[hit.direction] === label ? hit : undefined}
               />
             )
           })}
@@ -538,7 +578,15 @@ function StreamPane({ side, capture, flow, tab, mode, filter, keyword, go }: Str
             <tbody>
               {packets.slice(0, limit).map((p) => (
                 <tr key={p.index}>
-                  <td>{link(p.index)}</td>
+                  <td>
+                    {link(p.index)}
+                    {p.fragment_offset != null && (
+                      <small className="muted">
+                        {' '}
+                        · {p.duplicate ? '重复分片' : '分片'} +{p.fragment_offset}
+                      </small>
+                    )}
+                  </td>
                   <td>{direction[p.direction]}</td>
                   <td>{time(p.relative_ms)}</td>
                   <td>{p.flags || '—'}</td>
@@ -582,7 +630,6 @@ export default function Analysis({ projectId }: { projectId: string }) {
   const [tab, setTab] = useState<(typeof tabs)[number]>('追踪数据流')
   const [mode, setMode] = useState<(typeof display)[number]>('UTF-8')
   const [filter, setFilter] = useState<(typeof filters)[number]>('双向')
-  const [keyword, setKeyword] = useState('')
   function change(key: string, value: string, ...clear: string[]) {
     const next = new URLSearchParams(pending.current)
     clear.forEach((k) => next.delete(k))
@@ -599,9 +646,53 @@ export default function Analysis({ projectId }: { projectId: string }) {
     queryKey: ['analysis', query.toString()],
     enabled: !!left,
     queryFn: ({ signal }) => request<Result>('/analysis?' + query, { signal }),
+    // Keep the search controls and match index mounted during page-only navigation.
+    placeholderData: (previous, previousQuery) => {
+      const old = new URLSearchParams(String(previousQuery?.queryKey[1] ?? ''))
+      if (
+        ['project_id', 'left', 'right', 'left_flow', 'right_flow'].every(
+          (key) => old.get(key) === query.get(key),
+        )
+      )
+        return previous
+    },
     gcTime: 0,
   })
   const data = result.data
+  function goToHits(pages: (number | undefined)[]) {
+    const next = new URLSearchParams(pending.current)
+    if (['task', 'right', 'left_flow', 'right_flow'].some((key) => next.get(key) !== params.get(key))) return
+    pages.forEach((page, i) => {
+      if (page == null) return
+      const key = i ? 'right_page' : 'left_page'
+      if (Number(next.get(key) || 1) !== page) next.set(key, String(page))
+    })
+    if (next.toString() !== pending.current.toString()) replaceSelection(next)
+  }
+  function panes(word: string, hits: (StreamHit | undefined)[]) {
+    if (!data) return null
+    return (
+      <div className={data.right ? 'analysis-grid' : ''}>
+        {[data.left, data.right].map(
+          (capture, i) =>
+            capture?.selected && (
+              <StreamPane
+                key={capture.task_id + '-' + capture.selected.id + '-' + i}
+                side={i ? 'B' : 'A'}
+                capture={capture}
+                flow={capture.selected}
+                mode={mode}
+                tab={tab}
+                filter={filter}
+                keyword={word}
+                hit={hits[i]}
+                go={(n) => change(i ? 'right_page' : 'left_page', String(n))}
+              />
+            ),
+        )}
+      </div>
+    )
+  }
   return (
     <div className="page analysis">
       <header className="page-header">
@@ -640,7 +731,9 @@ export default function Analysis({ projectId }: { projectId: string }) {
               <button
                 type="button"
                 className="btn small"
-                onClick={() => replaceSelection(new URLSearchParams({ task: choices[1].id, right: choices[0].id }))}
+                onClick={() =>
+                  replaceSelection(new URLSearchParams({ task: choices[1].id, right: choices[0].id }))
+                }
               >
                 对比最近两份
               </button>
@@ -695,47 +788,22 @@ export default function Analysis({ projectId }: { projectId: string }) {
             <p className="muted">
               正向为首包发送端到对端，反向为对端返回。正文可能含敏感信息，字节流未解密、未解压。
             </p>
-            {tab === '追踪数据流' && (
-              <div className="row analysis-search">
-                <label>
-                  <Search size={17} />
-                  <input
-                    type="search"
-                    autoComplete="off"
-                    spellCheck={false}
-                    aria-label="查找本页内容"
-                    placeholder="查找本页内容"
-                    maxLength={128}
-                    value={keyword}
-                    onChange={(e) => setKeyword(e.target.value)}
-                  />
-                </label>
-                {keyword && (
-                  <button className="link" onClick={() => setKeyword('')}>
-                    清空查找
-                  </button>
-                )}
-                <small className="muted">仅查找当前页显示的 {mode} 文本，不区分大小写。</small>
-              </div>
+            {tab === '追踪数据流' ? (
+              <StreamSearch
+                key={[data.left, data.right]
+                  .map((c) => [c?.task_id, c?.selected?.id, c?.sha256].join('-'))
+                  .join('/')}
+                project={projectId}
+                captures={[data.left, data.right]}
+                mode={mode}
+                filter={filter}
+                go={goToHits}
+              >
+                {panes}
+              </StreamSearch>
+            ) : (
+              panes('', [])
             )}
-            <div className={data.right ? 'analysis-grid' : ''}>
-              {[data.left, data.right].map(
-                (capture, i) =>
-                  capture?.selected && (
-                    <StreamPane
-                      key={capture.task_id + '-' + capture.selected.id + '-' + i}
-                      side={i ? 'B' : 'A'}
-                      capture={capture}
-                      flow={capture.selected}
-                      mode={mode}
-                      tab={tab}
-                      filter={filter}
-                      keyword={keyword}
-                      go={(n) => change(i ? 'right_page' : 'left_page', String(n))}
-                    />
-                  ),
-              )}
-            </div>
           </div>
         </section>
       )}

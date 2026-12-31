@@ -1,0 +1,59 @@
+.subset-toggle[aria-pressed='true'] {
+  border-color: #e2b72d;
+  background: var(--selected);
+}
+.subset-panel {
+  margin: 0 12px 12px;
+  padding: 12px;
+  display: grid;
+  gap: 9px;
+  background: #f8f9fb;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.subset-tools {
+  justify-content: space-between;
+  min-width: 0;
+}
+.subset-panel .subset-input {
+  flex: 1 1 210px;
+  min-width: 0;
+  max-width: 380px;
+}
+.subset-input input:not([type='checkbox']):not([type='radio']):not([type='file']) {
+  flex: 1;
+  min-width: 100px;
+  min-height: 34px;
+  padding: 5px 8px;
+}
+.subset-numbers {
+  max-height: 4.5em;
+  overflow-y: auto;
+}
+.subset-panel .muted,
+.subset-receipt {
+  font-size: 13px;
+}
+.subset-receipt {
+  color: var(--success);
+}
+.subset-mark label {
+  display: grid;
+  cursor: pointer;
+  place-content: center;
+  min-height: 25px;
+}
+.timeline-table tr:has(.subset-mark input:checked) .subset-mark {
+  box-shadow: inset 3px 0 var(--accent);
+}
+@media (max-width: 600px) {
+  .subset-panel {
+    margin: 0 6px 10px;
+    padding: 9px;
+  }
+  .timeline .panel-header:has(.subset-toggle) .row.compact {
+    margin-left: auto;
+  }
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 from fractions import Fraction
+from io import BytesIO
 from pathlib import Path
 
 from packet_engine import MAX_PACKETS
@@ -32,16 +33,16 @@ def _options(data: bytes, endian: str) -> dict:
     return result
 
 
-def ng_records(path: Path):
+def ng_records(path: Path | bytes):
     """Yield index, timestamp, exact frame and interface metadata for each record."""
-    size = path.stat().st_size
+    size = len(path) if isinstance(path, bytes) else path.stat().st_size
     if not 28 <= size <= MAX_CAPTURE_SIZE:
         raise ValueError("PCAPNG 大小超出限制或文件被截断")
     endian = None
     interfaces = []
     section = 0
     index = 0
-    with path.open("rb") as source:
+    with (BytesIO(path) if isinstance(path, bytes) else path.open("rb")) as source:
         while source.tell() < size:
             start = source.tell()
             head = source.read(12)
@@ -111,7 +112,7 @@ def ng_records(path: Path):
                 yield index, stamp, body[payload_at : payload_at + caplen], metadata
 
 
-def classic_bytes(path: Path) -> bytes:
+def classic_bytes(path: Path | bytes) -> bytes:
     """Copy frame bytes exactly, rounding the timestamps to microseconds."""
     output = bytearray(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
     for _, stamp, frame, metadata in ng_records(path):

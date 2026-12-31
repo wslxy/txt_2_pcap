@@ -588,6 +588,32 @@ tbody tr:hover {
   width: auto;
   max-width: 220px;
 }
+.duplicate-link {
+  color: #765500;
+  font-size: 13px;
+  padding: 3px 0;
+}
+.duplicate-group {
+  flex-basis: 100%;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.duplicate-group > span {
+  min-width: 0;
+}
+.capture-digest {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 14px;
+  gap: 8px;
+}
+.capture-digest code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
 .dashboard {
   gap: clamp(22px, 2.15vw, 33px);
 }
@@ -980,6 +1006,14 @@ body:has(dialog[open]) {
   }
 }
 @media (max-width: 440px) {
+  .filters input[type='search'] {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .filters select {
+    flex: 1 1 120px;
+    min-width: 0;
+  }
   .form-grid {
     grid-template-columns: minmax(0, 1fr);
   }

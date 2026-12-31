@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   ArrowRight,
@@ -25,14 +25,22 @@ const actions = [
   ['/builder', SlidersHorizontal, '手动构造', '按协议字段逐步构造报文，生成自定义 PCAP'],
   ['/templates', Layers, '模板中心', '使用内置或自定义模板，快速生成常见流量'],
   ['/batch', Files, '批量制作', '用 CSV、JSONL 或参数矩阵批量生成 PCAP 文件'],
-  ['/validate', ShieldCheck, 'PCAP 验证', '解析与校验 PCAP 文件，检查协议与数据完整性'],
+  ['/validate', ShieldCheck, 'PCAP 验证', '一次检查多份抓包，定位异常并对比会话'],
 ] as const
 
 function taskLink(task: Task) {
   return (task.kind === 'batch' ? '/batch/' : '/tasks/') + task.id
 }
 
-function TaskRows({ tasks }: { tasks: Task[] }) {
+function TaskRows({
+  tasks,
+  duplicates,
+  showGroup,
+}: {
+  tasks: Task[]
+  duplicates?: Map<string, number>
+  showGroup: (digest: string) => void
+}) {
   return (
     <div className="table-wrap">
       <table className="task-table">
@@ -50,6 +58,7 @@ function TaskRows({ tasks }: { tasks: Task[] }) {
         <tbody>
           {tasks.map((task) => {
             const file = task.downloads.pcap || task.downloads.zip || task.downloads.report
+            const count = task.capture_sha256 && duplicates?.get(task.capture_sha256)
             return (
               <tr key={task.id}>
                 <td>
@@ -57,6 +66,16 @@ function TaskRows({ tasks }: { tasks: Task[] }) {
                     <File />
                     <span>{task.name}</span>
                   </Link>
+                  {!!count && count > 1 && (
+                    <button
+                      type="button"
+                      className="link duplicate-link"
+                      title="按完整 SHA-256 查看本项目中的所有相同抓包"
+                      onClick={() => showGroup(task.capture_sha256!)}
+                    >
+                      相同抓包 × {count} · {task.capture_sha256?.slice(0, 8)}
+                    </button>
+                  )}
                 </td>
                 <td>
                   <div className="row compact">
@@ -208,7 +227,27 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
   const [coverage, setCoverage] = useState('')
+  const [onlyDuplicates, setOnlyDuplicates] = useState(false)
+  const [group, setGroup] = useState('')
+  const duplicates = useMemo(() => {
+    const counts = new Map<string, number>()
+    if (!compact)
+      for (const t of tasks.data || []) {
+        if (!t.downloads.pcap || !t.capture_sha256) continue
+        counts.set(t.capture_sha256, (counts.get(t.capture_sha256) || 0) + 1)
+      }
+    return counts
+  }, [tasks.data, compact])
   const [limit, setLimit] = useState(30)
+  function showGroup(digest: string) {
+    setGroup(digest)
+    setTab('全部')
+    setStatus('')
+    setCoverage('')
+    setOnlyDuplicates(false)
+    setQuery('')
+    setLimit(30)
+  }
   const matches =
     tasks.data?.filter(
       (task) =>
@@ -217,7 +256,9 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
           (compact && tab === '生成' && task.kind === 'batch')) &&
         (!status || task.status === status) &&
         (!coverage || (task.semantic_status || 'unknown') === coverage) &&
-        [task.name, task.filename, task.protocol, task.id]
+        (!onlyDuplicates || (duplicates.get(task.capture_sha256 || '') || 0) > 1) &&
+        (!group || group === task.capture_sha256) &&
+        [task.name, task.filename, task.protocol, task.id, task.capture_sha256]
           .join(' ')
           .toLowerCase()
           .includes(query.toLowerCase().trim()),
@@ -237,7 +278,7 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
           <input
             type="search"
             aria-label="搜索任务"
-            placeholder="搜索任务、文件名、协议或 ID"
+            placeholder="任务、文件名、协议、ID 或 SHA-256"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -267,6 +308,29 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
             <option value="failed">语义失败</option>
             <option value="unknown">未记录</option>
           </select>
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={onlyDuplicates}
+              onChange={(event) => setOnlyDuplicates(event.target.checked)}
+            />
+            仅重复抓包
+          </label>
+          {group && (
+            <div className="row duplicate-group">
+              <span>
+                同一抓包 · SHA-256 <code>{group}</code>
+              </span>
+              <button type="button" className="link" onClick={() => setGroup('')}>
+                退出分组
+              </button>
+            </div>
+          )}
+          {onlyDuplicates && (
+            <p className="muted duplicate-group">
+              按本项目保存的完整 SHA-256 识别。未记录摘要的旧任务不参与分组。
+            </p>
+          )}
         </div>
       )}
       <Tabs
@@ -277,7 +341,13 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
       <div className="panel-body task-body">
         <Failure error={tasks.error} retry={tasks.refetch} />
         {tasks.isPending && <Loading />}
-        {!!matches.length && <TaskRows tasks={matches.slice(0, compact ? 6 : limit)} />}
+        {!!matches.length && (
+          <TaskRows
+            tasks={matches.slice(0, compact ? 6 : limit)}
+            duplicates={duplicates}
+            showGroup={showGroup}
+          />
+        )}
         {!compact && matches.length > limit && (
           <button type="button" className="btn more" onClick={() => setLimit(limit + 30)}>
             显示更多
@@ -285,7 +355,9 @@ export function TaskList({ projectId, compact = false }: { projectId: string; co
         )}
         {tasks.isSuccess && !matches.length && (
           <div className="empty">
-            {tab === '全部' && !query && !status && !coverage ? '当前项目暂无任务' : '暂无匹配任务'}
+            {tab === '全部' && !query && !status && !coverage && !group && !onlyDuplicates
+              ? '当前项目暂无任务'
+              : '暂无匹配任务'}
             <Link to={tab === '验证' ? '/validate' : tab === '批量' ? '/batch' : '/builder'} className="link">
               {tab === '验证' ? '验证文件' : tab === '批量' ? '批量制作' : '新建会话'}
               <ArrowRight />

@@ -10,6 +10,23 @@ python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 
 默认数据目录为 `backend/data`，可在启动前设置环境变量 `TXT2PCAP_DATA`。一个数据目录使用一个 Uvicorn 工作进程。SQLite 保存任务与项目，文件位于 `artifacts/<task_id>/`。服务重启时，仍在运行的任务会转为 `failed` 并记录 `INTERRUPTED`，批量任务可从冻结的配置重试。由于配置、HTTP 头、原始包、上传源文件和导出归档会保留输入明文，建议使用演示数据。
 
+## 1.5.0 验证队列、查找及选包
+
+多文件验证由页面逐份调用 POST /jobs/validate，默认每次只运行一项。这里沿用单份文件的任务、取消、重试、下载和错误码。离开页面不再提交后续项，已被后端接收的任务会继续。各接口均使用 /api 前缀。
+
+| 请求 | 说明 |
+|---|---|
+| GET /jobs/{id}?summary=true 或 GET /tasks/{id}?summary=true | 对单个任务读取 SQLite 中的列表摘要。优先于 compact=true，不包含 input_snapshot、logs、report、packets、items 或 files。已发布单文件任务增加 capture_sha256。列表和任务详情仍兼容旧版 |
+| GET /analysis | 返回的每侧 sha256 可用于后续查询。subset_ready 为 false 时不应整条预选，先回时间线核查。已重组 IPv4 数据报在 selected.frames 中列出原始分片，fragment_offset 为 IP 载荷字节偏移，fragment_payload_start 与 fragment_payload_end 为去掉传输头后的区间。缺少可解读传输首部时 seq、ack 可为空 |
+| POST /analysis/search | 先查 GET /analysis?left=任务ID。请求体填 task_id、sha256、flow、query。可选 project_id（默认 default）、direction（both、c2s 或 s2c）、mode（utf8 或 hex）。flow 从 1 开始，sha256 取当前文件的 64 位小写十六进制值。请求体最多 12 KiB，查询解码后限 1 至 256 字节，文本区分大小写，HEX 允许字节之间的空白 |
+| POST /tasks/{id}/subset | JSON 请求体形如 {"project_id":"default","packets":[6,4,4]}。限 64 KiB，包含 1 至 5000 个整数包号，从 1 开始，按原包序去重。此例返回第 4、6 包。响应为 application/vnd.tcpdump.pcap 或 application/x-pcapng，带文件名、X-Packet-Count、X-Source-SHA256、X-Capture-SHA256。无新增历史，不保证截取后是完整会话 |
+
+搜索返回 matches、truncated、unavailable、stream_bytes、limit_per_direction 和 warnings。按方向列出最多 100 处，可重叠。offset 从 0 开始，end 为排他上界。page、end_page、packet、end_packet 从 1 开始。packets 列出按载荷顺序对应的原始包号，遇到乱序分片可以非递增。UDP 数据报之间不做拼接匹配。查询文本不写入 URL 或任务日志。跨项目返回 404，文件与已保存摘要不一致返回 409 SOURCE_CORRUPT，页面摘要过期返回 409 CAPTURE_CHANGED。参数、查询和不支持的格式返回 422。缺片或冲突时查询仅覆盖可定位内容，无可识别会话时可能返回 UNMAPPED_FRAGMENTS。
+
+下载原始抓包和转换副本时，服务会核对原件，转换副本还会与原件重新转换的结果逐字节比较。响应头 X-Capture-SHA256 与 ETag 对应完整文件。支持单个 bytes 范围及 ETag 形式的 If-Range，多个范围或 If-Range 不匹配时按 HTTP 200 返回完整文件。页面在浏览器支持 Web Crypto 时复核下载摘要。无摘要的历史生成任务从保存的配置、时间和种子重建核验。旧上传任务没有 source_sha256 时可以查看与下载，重试和选包前需重新上传原件。
+
+选包仅支持可完整读入的经典 PCAP 或单节、单 Ethernet 接口、完整帧的 PCAPNG。选取经典 PCAP 时保留已记录的抓取长度与线上长度。选取 PCAPNG 时保留接口时间分辨率与偏移，移除接口名称、注释和无关块。下载文件仍含原帧和载荷，需按原件妥善保管。
+
 ## 1.4.0 接口补充
 
 启用 TShark 时，后端用二进制标准输入传递已回读的文件，参数为 `-n -r -`。这样外部工具不需要访问工作区路径。原有文件大小限制、字段检查、超时和退出码记录仍然生效。

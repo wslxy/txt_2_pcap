@@ -15,9 +15,11 @@ import {
   Minimize,
   Network,
   Pencil,
+  Scissors,
 } from 'lucide-react'
 import { statusNames, valueText, type Packet, type Report } from './model'
 import ReportView from './ReportView'
+import { PacketSubset, type SubsetSource } from './PacketSubset'
 import { Failure, Loading, Status, Tabs } from './ui'
 
 const flags: Record<string, string> = {
@@ -160,6 +162,7 @@ function HexView({ packet }: { packet: Packet }) {
 
 interface Props {
   taskId?: string
+  subset?: SubsetSource
   previewId?: string
   refreshPreview?: () => void
   initialPacket?: number
@@ -172,6 +175,7 @@ const noFilters = { keyword: '', protocol: '', direction: '', status: '', port: 
 
 export default function Timeline({
   taskId,
+  subset,
   previewId,
   refreshPreview,
   initialPacket,
@@ -184,13 +188,22 @@ export default function Timeline({
     !initialPacket && (showReport || !report.passed || !packets.length) ? '验证结果' : '协议字段',
   )
   const [selected, setSelected] = useState(
-    () => initialPacket ?? packets.find((p) => p.protocol === 'HTTP')?.index ?? packets[0]?.index,
+    () =>
+      initialPacket ??
+      subset?.initial?.[0] ??
+      packets.find((p) => p.protocol === 'HTTP')?.index ??
+      packets[0]?.index,
   )
   const [wide, setWide] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [filters, setFilters] = useState(noFilters)
   const [filtering, setFiltering] = useState(false)
-  const [page, setPage] = useState(() => Math.floor(((initialPacket || 1) - 1) / 100))
+  const [chosen, setChosen] = useState<Set<number> | null>(() => {
+    if (!subset?.initial) return null
+    const available = new Set(packets.map((p) => p.index))
+    return new Set(subset.initial.filter((n) => available.has(n)))
+  })
+  const [page, setPage] = useState(() => Math.floor(((initialPacket || subset?.initial?.[0] || 1) - 1) / 100))
   const table = useRef<HTMLDivElement>(null)
   const protocols = useMemo(() => [...new Set(packets.map((p) => p.protocol))].sort(), [packets])
   const unchecked = useMemo(
@@ -275,6 +288,18 @@ export default function Timeline({
               <span className="chip">{packets.length} 个数据包</span>
             </div>
             <div className="row compact">
+              {subset && (
+                <button
+                  className="btn small subset-toggle"
+                  type="button"
+                  title="选择并导出数据包"
+                  aria-pressed={chosen !== null}
+                  onClick={() => setChosen(chosen ? null : new Set())}
+                >
+                  <Scissors />
+                  {chosen ? '退出选包' : '选包导出'}
+                </button>
+              )}
               <button
                 type="button"
                 className="icon-btn"
@@ -387,11 +412,21 @@ export default function Timeline({
               </div>
             </div>
           )}
+          {subset && chosen && (
+            <PacketSubset
+              source={subset}
+              packets={packets}
+              matches={matches}
+              selected={chosen}
+              change={setChosen}
+            />
+          )}
           <div className="timeline-table table-wrap" ref={table}>
             <table>
               <caption className="sr-only">{packets.length} 个数据包的协议时间线</caption>
               <thead>
                 <tr>
+                  {subset && chosen && <th scope="col">导出</th>}
                   <th scope="col">#</th>
                   <th scope="col">
                     相对时间<span className="long-unit">（秒）</span>
@@ -425,6 +460,26 @@ export default function Timeline({
                     aria-selected={p.index === selectedPacket?.index}
                     onClick={() => setSelected(p.index)}
                   >
+                    {subset && chosen && (
+                      <td className="subset-mark" onClick={(event) => event.stopPropagation()}>
+                        <label>
+                          <input
+                            type="checkbox"
+                            aria-label={'导出第 ' + p.index + ' 个包'}
+                            checked={chosen.has(p.index)}
+                            onChange={() => {
+                              setChosen((current) => {
+                                if (!current) return null
+                                const next = new Set(current)
+                                if (next.has(p.index)) next.delete(p.index)
+                                else next.add(p.index)
+                                return next
+                              })
+                            }}
+                          />
+                        </label>
+                      </td>
+                    )}
                     <td>
                       <button
                         type="button"

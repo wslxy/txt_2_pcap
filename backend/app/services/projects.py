@@ -22,7 +22,8 @@ from pcap_validation import report_markdown, validate_pcap
 from ..schemas import Name, Project, TaskLog
 from ..store import ACTIVE, APIError, Store, atomic_bytes, encode, new_id, now, project_record
 from ..templates import custom_template, make_template
-from .captures import SOURCE_NAMES, generation_snapshot, read_upload, upload_matches
+from .capture_io import generation_snapshot, original_digest, verified_artifact
+from .captures import SOURCE_NAMES, read_upload, upload_matches
 from .batch_preflight import coverage
 from .reports import write_report
 
@@ -51,6 +52,7 @@ class ArchivedTask(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     packet_count: int = Field(ge=0)
+    capture_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     total: int | None = None
     completed: int | None = None
     succeeded: int | None = None
@@ -128,7 +130,8 @@ def export_project(store: Store, project_id: str) -> bytes:
                 path = store.download_path(task, key)
                 if total + path.stat().st_size > MAX_EXPANDED:
                     raise _too_large()
-                content = path.read_bytes()
+                content = (verified_artifact(store, task, key)[0] if key in {"pcap", "classic"}
+                           else path.read_bytes())
                 if key == "pcap" and source_data is not None and content != source_data:
                     raise APIError(409, "SOURCE_CORRUPT", "下载文件与上传原件不一致，无法导出项目")
                 add(_member(task_id, key), content)
@@ -240,6 +243,8 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
     task["logs"].append({"time": now(), "message": "从项目归档恢复"})
     if len(record.file_keys) != len(set(record.file_keys)):
         raise ValueError("归档制品名称重复")
+    if record.capture_sha256 and (record.kind == "batch" or "pcap" not in record.file_keys):
+        raise ValueError("抓包摘要缺少对应的单文件制品")
     source_data = _archived_upload(archive, record)
     task["sensitive_categories"] = sensitive_categories(encode(record.input_snapshot).encode())
     if record.kind == "validate" and record.random_seed is not None:
@@ -249,6 +254,13 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
         data = archive.read(_member(record.id, key))
         if key == "config" and json.loads(data) != record.input_snapshot:
             raise ValueError("配置文件与任务快照不一致")
+        if key == "pcap":
+            digest = hashlib.sha256(data).hexdigest()
+            if len(data) > MAX_CAPTURE_SIZE or (record.capture_sha256 and record.capture_sha256 != digest):
+                raise ValueError("归档抓包超出大小限制或与原始摘要不一致")
+            if not record.capture_sha256 and expected is not None and original_digest(expected) != digest:
+                raise ValueError("旧版抓包与生成配置不符")
+            task["capture_sha256"] = digest
         if key == "pcap" and record.kind == "validate":
             if len(data) != record.input_snapshot.get("size") or (source_data is not None and data != source_data):
                 raise ValueError("验证任务的下载文件与原始上传不一致")

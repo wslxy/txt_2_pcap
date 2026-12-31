@@ -1,10 +1,39 @@
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, ChevronDown, SlidersHorizontal } from 'lucide-react'
+import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { ArrowLeft, ChevronDown, Copy, SlidersHorizontal } from 'lucide-react'
 import { request } from './api'
 import { dateTime, kindNames, type TaskDetail } from './model'
 import { Downloads, Failure, Loading, Status } from './ui'
 import Timeline from './Timeline'
+
+function CaptureDigest({ digest }: { digest: string }) {
+  const [message, setMessage] = useState('')
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(digest)
+      setMessage('已复制')
+    } catch {
+      setMessage('请选中摘要后手动复制。')
+    }
+  }
+  return (
+    <div className="capture-digest muted">
+      <span>抓包 SHA-256</span>
+      <code>{digest}</code>
+      <button
+        type="button"
+        className="icon-btn"
+        aria-label="复制 SHA-256"
+        title="复制 SHA-256"
+        onClick={copy}
+      >
+        <Copy />
+      </button>
+      <span role="status">{message}</span>
+    </div>
+  )
+}
 
 interface Props {
   projectId: string
@@ -12,6 +41,7 @@ interface Props {
 }
 export default function TaskView({ projectId, selectProject }: Props) {
   const { id } = useParams()
+  const location = useLocation()
   const [search] = useSearchParams()
   const navigate = useNavigate()
   const client = useQueryClient()
@@ -37,8 +67,13 @@ export default function TaskView({ projectId, selectProject }: Props) {
   if (detail.isPending) return <Loading />
   if (!task) return <Failure error={detail.error} retry={detail.refetch} />
   if (task.kind === 'batch') return <Navigate replace to={'/batch/' + task.id} />
+  const selection = location.state?.subsetTask === id ? location.state.packetNumbers : undefined
+  const initial =
+    Array.isArray(selection) && selection.length <= 5000 && selection.every(Number.isInteger)
+      ? (selection as number[])
+      : undefined
   const requested = Number(search.get('packet'))
-  const focus = task.packets?.some((p) => p.index === requested) ? requested : undefined
+  const focus = task.packets?.some((p) => p.index === requested) ? requested : initial?.[0]
   const missingSource = task.kind === 'validate' && !task.input_snapshot.source_sha256
   return (
     <div className="page task-detail">
@@ -100,6 +135,7 @@ export default function TaskView({ projectId, selectProject }: Props) {
           <Failure error={cancel.error} />
           <Failure error={retry.error} />
           <Downloads task={task} />
+          {task.capture_sha256 && <CaptureDigest key={task.id} digest={task.capture_sha256} />}
           {task.downloads.pcap && task.project_id === projectId && (
             <div className="row">
               <Link className="link" to={'/analysis?task=' + task.id}>
@@ -126,9 +162,14 @@ export default function TaskView({ projectId, selectProject }: Props) {
       </section>
       {task.report && (
         <Timeline
-          key={task.id + '-' + (focus || '')}
+          key={task.id + '-' + location.key}
           initialPacket={focus}
           taskId={task.compact ? task.id : undefined}
+          subset={
+            task.downloads.pcap && projectId === task.project_id
+              ? { taskId: task.id, projectId, initial }
+              : undefined
+          }
           packets={task.packets}
           report={task.report}
           showReport={task.kind === 'validate'}

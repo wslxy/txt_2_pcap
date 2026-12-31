@@ -23,9 +23,11 @@ from pcap_validation import MAX_CAPTURE_SIZE, tshark_info
 from . import VERSION
 from .migrations import SCHEMA_VERSION
 from .schemas import Cleanup, Project, Scenario, Template, input_issue
+from .services.capture_io import capture_response, verified_artifact
 from .services.captures import generate, preview, validate_upload
 from .services.analysis import register_analysis
 from .services.sharing import register_sharing
+from .services.subsets import register_subsets
 from .services.jobs import CaptureJobs
 from .services.previews import PreviewCache
 from .services.reports import packet_page, timeline
@@ -49,6 +51,10 @@ def error(status: int, code: str, message: str, details=None) -> JSONResponse:
 
 
 def _request_limit(path: str) -> int:
+    if path == "/api/analysis/search":
+        return 12 * 1024
+    if path.startswith("/api/tasks/") and path.endswith("/subset"):
+        return 64 * 1024
     if path == "/api/projects/import":
         return MAX_ARCHIVE + MIB
     if path in {"/api/validate", "/api/jobs/validate"} or path.startswith("/api/batches"):
@@ -269,7 +275,9 @@ def _task_routes(api: APIRouter, store: Store, jobs: CaptureJobs, previews: Prev
 
     @api.get("/jobs/{task_id}")
     @api.get("/tasks/{task_id}")
-    def task(task_id: str, compact: bool = False):
+    def task(task_id: str, compact: bool = False, summary: bool = False):
+        if summary:
+            return store.task_summary(task_id)
         task = store.get_task(task_id, include_report=not compact)
         if compact and task["kind"] != "batch" and "report" in task["files"]:
             data = timeline(store, task)
@@ -305,12 +313,16 @@ def _task_routes(api: APIRouter, store: Store, jobs: CaptureJobs, previews: Prev
             yield
 
     @api.get("/tasks/{task_id}/files/{key}", dependencies=[Depends(hold_download)])
-    def download(task_id: str, key: str):
+    def download(task_id: str, key: str, request: Request):
         task = store.get_task(task_id, include_report=False)
         path = store.download_path(task, key)
         filename = path.name if key == "pcap" else f"{path.stem}-{task_id[:8]}{path.suffix}"
         mime = "application/x-pcapng" if path.suffix == ".pcapng" else MIME.get(key, "application/octet-stream")
-        return FileResponse(path, filename=filename, media_type=mime)
+        response = FileResponse(path, filename=filename, media_type=mime)
+        if key not in {"pcap", "classic"}:
+            return response
+        data, digest = verified_artifact(store, task, key)
+        return capture_response(request, response, data, digest)
 
 
 def create_app(data_dir: Path | None = None) -> FastAPI:
@@ -361,6 +373,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     _task_routes(api, store, jobs, previews)
     register_analysis(api, store)
     register_sharing(api, store)
+    register_subsets(api, store)
     app.include_router(api)
     from backend.batches import register_batches
 

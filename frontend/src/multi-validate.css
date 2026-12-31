@@ -1,0 +1,92 @@
+.drop-zone.multi-drop {
+  min-height: 102px;
+  padding: 12px 20px;
+  gap: 4px;
+}
+.drop-zone.multi-drop svg {
+  width: 24px;
+  height: 24px;
+  margin: 0;
+}
+.multi-validate h2 {
+  font-size: 20px;
+}
+.multi-validate .muted,
+.multi-progress,
+.multi-result,
+.multi-actions {
+  font-size: 14px;
+}
+.multi-validate .validation-bar > .row {
+  min-width: 0;
+}
+.multi-validate .check-row {
+  overflow-wrap: anywhere;
+}
+.multi-danger {
+  color: var(--danger);
+}
+.multi-progress progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 8px;
+  border: none;
+  border-radius: 8px;
+  background: var(--bg);
+  accent-color: #dfac14;
+  overflow: hidden;
+}
+.multi-progress progress::-webkit-progress-bar {
+  background: var(--bg);
+}
+.multi-progress progress::-webkit-progress-value {
+  background: var(--accent);
+}
+.multi-files {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  border-block: 1px solid var(--line);
+}
+.multi-files li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 166px;
+  gap: 8px 16px;
+  align-items: center;
+  padding-block: 14px;
+  overflow-wrap: anywhere;
+}
+.multi-files li + li {
+  border-top: 1px solid var(--line);
+}
+.multi-name,
+.multi-result {
+  display: grid;
+  gap: 3px;
+}
+.multi-actions {
+  justify-content: end;
+}
+.multi-actions .check-row {
+  gap: 5px;
+}
+.multi-actions .link svg {
+  width: 16px;
+  height: 16px;
+}
+@media (max-width: 768px) {
+  .multi-files li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .multi-actions:empty {
+    display: none;
+  }
+  .multi-actions {
+    justify-content: space-between;
+  }
+  .multi-actions .check-row,
+  .multi-actions .link {
+    min-height: 36px;
+  }
+}
