@@ -17,7 +17,7 @@ from typing import Any
 
 import scapy
 
-from capture_privacy import sensitive_categories
+from capture_privacy import snapshot_categories
 
 from . import VERSION
 from .schemas import Artifact
@@ -406,7 +406,7 @@ class Store:
             "id": task_id, "task_id": task_id, "kind": kind, "name": name,
             "project_id": project_id, "template_id": template_id,
             "input_snapshot": snapshot, "random_seed": seed,
-            "sensitive_categories": sensitive_categories(encode(snapshot).encode()),
+            "sensitive_categories": snapshot_categories(kind, snapshot),
             "engine_version": VERSION, "scapy_version": scapy.__version__,
             "status": "running", "started_at": started, "finished_at": None,
             "artifact_path": None, "validation_report_path": None,

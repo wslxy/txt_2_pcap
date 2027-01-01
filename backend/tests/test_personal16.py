@@ -16,6 +16,7 @@ from scapy.utils import rdpcap
 from backend.app.main import create_app
 from backend.app.migrations import _baseline, _lifecycle, version
 from backend.app.services.rebuild import _body
+from capture_privacy import sensitive_categories, snapshot_categories
 
 
 @pytest.fixture
@@ -25,6 +26,19 @@ def api(tmp_path):
 
 
 BASE = '/api/projects/default/drafts'
+
+
+def test_metadata_digits_are_not_phone_numbers_but_content_still_is(api):
+    digest = 'a' * 20 + '13800000000' + 'f' * 33
+    assert '手机号码' in sensitive_categories(digest.encode())
+    assert not snapshot_categories('validate', {'filename': 'test.pcap', 'source_sha256': digest})
+    assert snapshot_categories('validate', {'filename': '13800000000.pcap'}) == ['手机号码']
+    assert not snapshot_categories('generate', {'request_hex':digest,'seed':13800000000})
+    task, _ = _original(api, protocol='udp', request_hex='13800000000'.encode().hex())
+    assert '手机号码' in task['sensitive_categories'] and '手机号码' in task['report']['sensitive_categories']
+    store = api.app.state.store
+    sample = store.new_task('validate', 'default', 'test', {'source_sha256':digest}, None)
+    assert sample['sensitive_categories'] == []
 
 
 @pytest.mark.parametrize('value', ['{"token":"t","passphrase":"PRIVATE16"}',

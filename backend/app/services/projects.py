@@ -16,7 +16,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from pydantic import BaseModel, Field
 
 from capture_formats import MAX_CAPTURE_SIZE, PCAPNG, classic_bytes
-from capture_privacy import sensitive_categories
+from capture_privacy import snapshot_categories
 from pcap_validation import report_markdown, validate_pcap
 
 from ..schemas import Name, Project, TaskLog
@@ -256,7 +256,7 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
                                or record.file_keys != ["config"] or record.capture_sha256 is not None):
         raise ValueError("仅保留配置的记录只适用于成功的单次生成任务")
     source_data = _archived_upload(archive, record)
-    task["sensitive_categories"] = sensitive_categories(encode(record.input_snapshot).encode())
+    task["sensitive_categories"] = snapshot_categories(record.kind, record.input_snapshot)
     if record.kind == "validate" and record.random_seed is not None:
         raise ValueError("验证任务不应包含生成种子")
     expected = generation_snapshot(task) if record.kind == "generate" else None

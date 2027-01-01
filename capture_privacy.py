@@ -1,6 +1,7 @@
 """Local hints about potentially identifying fields. Never return matched values."""
 from __future__ import annotations
 
+import json
 import re
 
 # Only these human-readable labels may enter a shareable summary. Detection is
@@ -24,3 +25,17 @@ CATEGORIES = frozenset(_PATTERNS)
 def sensitive_categories(data: bytes) -> list[str]:
     """Recognize common HTTP, query, form and JSON keys, including escaped JSON."""
     return [label for label, pattern in _PATTERNS.items() if pattern.search(data)]
+
+
+def snapshot_categories(kind: str, snapshot: dict) -> list[str]:
+    """Inspect user content, excluding generated digests and numeric transport metadata.
+
+    Capture validation scans decoded payloads separately, including reassembled TCP.
+    Hex encodings and the upload hash can contain digit runs resembling phone numbers.
+    """
+    if kind == 'validate':
+        return sensitive_categories(str(snapshot.get('filename', '')).encode())
+    ignored = {'source_sha256', 'request_hex', 'response_hex', 'seed', 'start_time',
+               'client_isn', 'server_isn', 'fingerprint'}
+    fields = {key: value for key, value in snapshot.items() if key not in ignored}
+    return sensitive_categories(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode())
