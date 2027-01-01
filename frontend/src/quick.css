@@ -1,0 +1,64 @@
+.quick-fields {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1.3fr) minmax(310px, 1fr);
+  gap: 18px;
+}
+.quick-convert .quick-between {
+  justify-content: space-between;
+}
+.quick-between select {
+  width: auto;
+}
+.quick-input textarea {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.quick-fields small {
+  font-size: 14px;
+}
+.quick-overview {
+  padding: 15px;
+  background: var(--bg);
+  border-radius: 8px;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.quick-endpoints {
+  display: grid;
+  gap: 6px;
+}
+.quick-convert .quick-review .btn {
+  white-space: normal;
+}
+.quick-preview summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.quick-preview pre {
+  margin-top: 10px;
+  padding: 12px;
+  background: var(--bg);
+  border-radius: 8px;
+  max-height: 260px;
+}
+@media (max-width: 1040px) {
+  .quick-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 600px) {
+  .quick-input textarea {
+    max-height: 210px;
+  }
+  .quick-fields small {
+    font-size: 13px;
+  }
+  .quick-fields .panel-body {
+    gap: 12px;
+  }
+}

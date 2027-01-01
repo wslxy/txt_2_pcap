@@ -1,0 +1,39 @@
+.guide-options {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+.onboarding-card .onboarding-topline {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.onboarding-card .guide-options {
+  margin-inline-start: auto;
+}
+.guide-options button {
+  white-space: nowrap;
+}
+.lesson-inspector p,
+.lab-first .scope-note {
+  overflow-wrap: anywhere;
+}
+.lab-first[lang='en'] .lesson-steps b {
+  flex-shrink: 0;
+}
+@media (max-width: 540px) {
+  .onboarding-card[lang='en'] .onboarding-actions {
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .onboarding-card[lang='en'] .onboarding-actions-right {
+    min-width: 0;
+  }
+  .onboarding-card[lang='en'] .onboarding-actions-right .btn {
+    white-space: normal;
+    flex-basis: 100%;
+    line-height: 1.3;
+  }
+  .lab-first[lang='en'] .segments {
+    max-width: 100%;
+  }
+}

@@ -33,9 +33,15 @@ import SaveTemplate from './SaveTemplate'
 import Timeline from './Timeline'
 import BuilderRawHttp from './BuilderRawHttp'
 import { useBuilderHistory, type EditorState } from './builderHistory'
+import { DraftControls, getDraft, type DraftDetail } from './Drafts'
+import { readDraftLink } from './handoff'
 import './builder.css'
 
 interface Draft {
+  stored?: DraftDetail
+  compareId?: string
+  compareFlow?: number
+  notes?: string[]
   template?: Template
   editTemplate?: boolean
   scenario?: Partial<Scenario>
@@ -54,7 +60,7 @@ function initialValues(draft: Draft, project?: Project): EditorState {
       (spec.protocol === 'http' ? 'HTTP ' + spec.method : spec.protocol.toUpperCase() + ' 会话'),
     origin: draft.template,
     editTemplate: draft.editTemplate,
-    expert: !!spec.overrides.length,
+    expert: !!spec.overrides.length || !!draft.stored?.expert,
   }
 }
 
@@ -76,6 +82,8 @@ interface BuilderProps {
 
 interface Source {
   projectId: string
+  draftId?: string
+  revision?: number
   templateId?: string
   taskId?: string
   editTemplate?: boolean
@@ -83,7 +91,17 @@ interface Source {
 
 export default function Builder(props: BuilderProps) {
   const { state, key } = useLocation()
+  const [transfer] = useState(() =>
+    typeof state?.transferId === 'string' ? readDraftLink(props.projectId, state.transferId) : null,
+  )
   if (state == null) return <Editor {...props} draft={{}} />
+  if (state.projectId === props.projectId && typeof state.transferId === 'string') {
+    return transfer ? (
+      <Editor {...props} draft={transfer} />
+    ) : (
+      <Navigate replace to="/builder" state={{ blocked: true }} />
+    )
+  }
   if (state.fromKnowledge === true && state.scenario && typeof state.scenario === 'object') {
     return <Editor {...props} draft={{ scenario: state.scenario, name: state.name }} />
   }
@@ -106,7 +124,11 @@ export default function Builder(props: BuilderProps) {
     state.projectId !== props.projectId ||
     state.scenario ||
     state.template ||
-    !(typeof state.taskId === 'string' || typeof state.templateId === 'string')
+    !(
+      typeof state.taskId === 'string' ||
+      typeof state.templateId === 'string' ||
+      typeof state.draftId === 'string'
+    )
   ) {
     return <Navigate replace to="/builder" state={{ blocked: true }} />
   }
@@ -116,18 +138,26 @@ export default function Builder(props: BuilderProps) {
 function LoadSource({ source, entry, ...props }: BuilderProps & { source: Source; entry: string }) {
   const { taskId, templateId, projectId, editTemplate } = source
   const load = useQuery({
-    queryKey: ['builder-source', projectId, taskId, templateId, entry],
+    queryKey: ['builder-source', projectId, taskId, templateId, entry, source.draftId, source.revision],
     gcTime: 0,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     queryFn: async ({ signal }): Promise<Draft> => {
+      if (source.draftId) {
+        const stored = await getDraft(projectId, source.draftId, source.revision, signal)
+        return { stored, scenario: stored.scenario, name: stored.name }
+      }
       if (taskId) {
         const task = await request<TaskDetail>('/tasks/' + encodeURIComponent(taskId) + '?compact=true', {
           signal,
         })
         if (task.kind !== 'generate' || task.project_id !== projectId)
           throw new Error('当前项目没有此生成任务。')
-        return { scenario: task.input_snapshot, name: task.name }
+        return {
+          scenario: task.input_snapshot,
+          name: task.name,
+          compareId: task.downloads.pcap ? task.id : undefined,
+        }
       }
       const template = await request<Template>(
         '/templates/' + encodeURIComponent(templateId!) + '?project_id=' + encodeURIComponent(projectId),
@@ -143,6 +173,7 @@ function LoadSource({ source, entry, ...props }: BuilderProps & { source: Source
 }
 
 function Editor({ projectId, project, draft }: BuilderProps & { draft: Draft }) {
+  const [detached, setDetached] = useState(0)
   const history = useBuilderHistory(projectId, () => initialValues(draft, project))
   const { spec, name, origin, expert } = history.current
   const [raw, setRaw] = useState(false)
@@ -385,25 +416,37 @@ function Editor({ projectId, project, draft }: BuilderProps & { draft: Draft }) 
             <button className="link" type="button" onClick={() => replaceEditor(initialValues({}, project))}>
               <RotateCcw /> 恢复默认
             </button>
+            <DraftControls
+              key={detached}
+              projectId={projectId}
+              value={history.current}
+              dirty={history.dirty}
+              initial={detached ? undefined : draft.stored}
+              disabled={generate.isPending}
+              frozen={!!(saving || edit || raw)}
+              undo={() => history.canUndo && travel('undo')}
+              redo={() => history.canRedo && travel('redo')}
+            />
             <div className="builder-draft row">
               <span
                 className="muted"
-                title="每个项目保留一份最近编辑的表单，最多五个项目。刷新或关闭标签页后清除。"
+                title="临时副本只保留在当前标签页。刷新或关闭后清除，主动保存到本机的版本仍可打开。"
               >
                 {history.previous
                   ? history.dirty
-                    ? '旧稿已保留，暂停暂存'
+                    ? '旧稿和本次编辑暂存于内存'
                     : '此项目有未恢复草稿'
                   : history.dirty
-                    ? '草稿已暂存'
+                    ? '临时副本'
                     : '临时草稿'}{' '}
-                · 仅当前标签页
+                · 刷新后清除
               </span>
               {history.previous && (
                 <button
                   className="link"
                   type="button"
                   onClick={() => {
+                    setDetached((n) => n + 1)
                     history.clear()
                     replaceEditor(history.previous!)
                   }}
@@ -414,6 +457,18 @@ function Editor({ projectId, project, draft }: BuilderProps & { draft: Draft }) 
               {history.previous && history.dirty && (
                 <button className="link" type="button" onClick={history.overwrite}>
                   覆盖旧草稿
+                </button>
+              )}
+              {history.alternate && !history.dirty && (
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => {
+                    setDetached((n) => n + 1)
+                    replaceEditor(history.alternate!)
+                  }}
+                >
+                  恢复最近编辑
                 </button>
               )}
               {(history.previous || history.dirty) && (
@@ -429,6 +484,28 @@ function Editor({ projectId, project, draft }: BuilderProps & { draft: Draft }) 
             </div>
           </div>
         </div>
+        {!detached && draft.compareId && (
+          <p className="scope-note row">
+            正在编辑副本，原文件会保留。{draft.notes?.join('。')}
+            <Link className="link" to={'/tasks/' + draft.compareId}>
+              查看原件
+            </Link>
+            {task?.downloads.pcap && (
+              <Link
+                className="btn small"
+                to={
+                  '/analysis?task=' +
+                  draft.compareId +
+                  '&right=' +
+                  task.id +
+                  (draft.compareFlow ? '&left_flow=' + draft.compareFlow : '')
+                }
+              >
+                对比修改前后
+              </Link>
+            )}
+          </p>
+        )}
         {saved && (
           <div role="status" className="notice">
             已保存模板「{saved}」{'　'}

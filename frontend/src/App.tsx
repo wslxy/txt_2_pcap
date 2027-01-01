@@ -12,6 +12,10 @@ import {
   Menu,
   ShieldCheck,
   SlidersHorizontal,
+  Zap,
+  Wrench,
+  Search,
+  Settings2,
   X,
 } from 'lucide-react'
 import { ApiError, useHealth, useProjects, useReadiness } from './api'
@@ -21,8 +25,15 @@ import Onboarding, { ONBOARDING_STORAGE_KEY } from './Onboarding'
 import AppErrorBoundary from './AppErrorBoundary'
 import { safeGet, safeSet } from './storage'
 import { version as uiVersion } from '../package.json'
+import { SearchDialog, Preferences, usePreferences } from './Workspace'
+import { forgetTransfers } from './handoff'
+import { useLanguage } from './language'
+import './workspace16.css'
 
 const Builder = lazy(() => import('./Builder'))
+const QuickConvert = lazy(() => import('./QuickConvert'))
+const ToolBox = lazy(() => import('./ToolBox'))
+const FirstCapture = lazy(() => import('./FirstCapture'))
 const Analysis = lazy(() => import('./Analysis'))
 const Templates = lazy(() => import('./Templates'))
 const Batch = lazy(() => import('./Batch'))
@@ -33,6 +44,7 @@ const Knowledge = lazy(() => import('./Knowledge'))
 
 const links = [
   ['/', '工作台', House],
+  ['/quick', '快速转换', Zap],
   ['/builder', '手动构造', SlidersHorizontal],
   ['/templates', '模板中心', Layers],
   ['/batch', '批量制作', Files],
@@ -41,6 +53,7 @@ const links = [
   ['/tasks', '任务中心', ClipboardList],
   ['/projects', '项目管理', Folder],
   ['/knowledge', '网络知识库', BookOpen],
+  ['/tools', '离线工具箱', Wrench],
 ] as const
 
 function Brand() {
@@ -55,6 +68,23 @@ function Brand() {
 }
 
 export default function App() {
+  const en = useLanguage() === 'en'
+  const labels: Record<string, string> = {
+    '/': 'Workbench',
+    '/builder': 'Builder',
+    '/templates': 'Templates',
+    '/tasks': 'Tasks',
+    '/batch': 'Batch',
+    '/knowledge': 'Learn',
+    '/analysis': 'Compare',
+    '/projects': 'Projects',
+    '/tools': 'Offline tools',
+    '/validate': 'Validation',
+    '/quick': 'Quick conversion',
+    '/learn': 'First capture',
+  }
+  const [preferences, setPreferences] = usePreferences()
+  const [dialog, setDialog] = useState<'prefs' | 'search'>()
   const projects = useProjects()
   const health = useHealth()
   const readiness = useReadiness()
@@ -81,6 +111,7 @@ export default function App() {
   const project = projects.data?.find((p) => p.id === selected) || projects.data?.[0]
   const projectId = project?.id || selected
   function switchProject(id: string) {
+    forgetTransfers(projectId)
     safeSet('studio.project', id)
     setSelected(id)
     setExpanded(false)
@@ -98,13 +129,36 @@ export default function App() {
     navigate(route)
   }
   useEffect(() => {
+    function find(event: KeyboardEvent) {
+      if (
+        !onboardingOpen &&
+        !dialog &&
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === 'k' &&
+        !document.querySelector('dialog[open]')
+      ) {
+        event.preventDefault()
+        setExpanded(false)
+        setDialog('search')
+      }
+    }
+    window.addEventListener('keydown', find)
+    return () => window.removeEventListener('keydown', find)
+  }, [onboardingOpen, dialog])
+  useEffect(() => {
     setExpanded(false)
     window.scrollTo(0, 0)
     const active = links.find(
       ([path]) => path === location.pathname || location.pathname.startsWith(path + '/'),
     )
-    document.title = (active?.[1] || '工作台') + ' · Txt2Pcap Studio'
-  }, [location])
+    document.documentElement.lang = en ? 'en' : 'zh-CN'
+    document.title =
+      (en
+        ? labels[active?.[0] || location.pathname] || 'Workbench'
+        : location.pathname === '/learn'
+          ? '第一次抓包实验'
+          : active?.[1] || '工作台') + ' · Txt2Pcap Studio'
+  }, [location, en])
   useEffect(() => {
     if (!expanded) return
     const opener = navToggleRef.current
@@ -177,11 +231,37 @@ export default function App() {
           </select>
           <ChevronDown />
         </label>
+        <div className="studio-commands">
+          <button
+            type="button"
+            className="studio-find"
+            onClick={() => {
+              setExpanded(false)
+              setDialog('search')
+            }}
+            title="搜索功能、任务、模板和草稿"
+          >
+            <Search size={16} />
+            {en ? 'Search' : '搜索'} <kbd>Ctrl K</kbd>
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={en ? 'Preferences' : '外观与偏好'}
+            title={en ? 'Preferences' : '外观与偏好'}
+            onClick={() => {
+              setExpanded(false)
+              setDialog('prefs')
+            }}
+          >
+            <Settings2 />
+          </button>
+        </div>
         <nav aria-label="产品模块">
           {links.map(([path, label, Icon]) => (
             <NavLink key={path} to={path} end={path === '/'} onClick={() => setExpanded(false)}>
               <Icon />
-              {label}
+              {en ? labels[path] : label}
             </NavLink>
           ))}
         </nav>
@@ -200,7 +280,7 @@ export default function App() {
               online ? 'online' : health.isError || readiness.isError || projects.isError ? 'offline' : ''
             }
           />
-          {state}
+          {en ? (online ? 'Connected locally' : lowDisk ? 'Low disk space' : 'Check connection') : state}
         </button>
       </aside>
       <main key={projectId} inert={expanded || onboardingOpen}>
@@ -247,6 +327,9 @@ export default function App() {
                 }
               />
               <Route path="/templates" element={<Templates projectId={projectId} />} />
+              <Route path="/quick" element={<QuickConvert key={location.key} projectId={projectId} />} />
+              <Route path="/tools" element={<ToolBox key={location.key} projectId={projectId} />} />
+              <Route path="/learn" element={<FirstCapture projectId={projectId} />} />
               <Route path="/batch/:id?" element={<Batch projectId={projectId} />} />
               <Route path="/validate" element={<Validate projectId={projectId} />} />
               <Route path="/analysis" element={<Analysis projectId={projectId} />} />
@@ -266,6 +349,16 @@ export default function App() {
         </AppErrorBoundary>
       </main>
       {onboardingOpen && <Onboarding onComplete={completeOnboarding} onNavigate={navigateFromOnboarding} />}
+      {dialog === 'prefs' && (
+        <Preferences value={preferences} change={setPreferences} close={() => setDialog(undefined)} />
+      )}
+      {dialog === 'search' && (
+        <SearchDialog
+          projectId={projectId}
+          pages={links.map(([path, name]) => ({ path, name: en ? labels[path] : name }))}
+          close={() => setDialog(undefined)}
+        />
+      )}
     </>
   )
 }

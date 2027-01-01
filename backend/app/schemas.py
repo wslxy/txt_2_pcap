@@ -15,6 +15,12 @@ def merge_session(values: dict, overrides: dict) -> None:
     """An explicit legacy interval (including zero) overrides the inherited timing mode."""
     if "interval" in overrides and "capture_profile" not in overrides:
         values["capture_profile"] = "fixed"
+    if "protocol" in overrides and overrides["protocol"] != values.get("protocol", "http"):
+        for key in ("request_hex", "response_hex", "http_mode"):
+            values.pop(key, None)
+    for direction in ("request", "response"):
+        if direction + "_body" in overrides and direction + "_hex" not in overrides:
+            values.pop(direction + "_hex", None)
     values.update(overrides)
 
 

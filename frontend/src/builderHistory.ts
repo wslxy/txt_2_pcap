@@ -10,8 +10,14 @@ export interface EditorState {
 }
 
 // Never use browser storage for request bodies, credentials or packet bytes.
-// Only the most recent edit per project survives route changes in this tab.
+// Pending edits are kept in this tab until reload or explicit removal.
 const drafts = new Map<string, EditorState>()
+// Keep both edits if a user starts another session before resolving the recovery prompt.
+const fallback = new Map<string, EditorState>()
+export function discardTemporary(projectId: string) {
+  drafts.delete(projectId)
+  fallback.delete(projectId)
+}
 const maxProjects = 5
 const maxChanges = 16
 
@@ -25,17 +31,23 @@ export function useBuilderHistory(projectId: string, initial: () => EditorState)
     before: [] as EditorState[],
     after: [] as EditorState[],
     previous: drafts.get(projectId),
+    alternate: fallback.get(projectId),
     dirty: false,
     group: '',
     time: 0,
   }))
   const { current, dirty, previous, before, after } = history
   useEffect(() => {
-    if (!dirty || previous) return
+    if (!dirty) return
+    if (previous) {
+      fallback.set(projectId, { name: current.name, spec: current.spec, expert: current.expert })
+      if (fallback.size > maxProjects) fallback.delete(fallback.keys().next().value!)
+      return
+    }
     drafts.delete(projectId)
     // A restored draft is a copy. Never point it at a stale template for updates.
     drafts.set(projectId, { name: current.name, spec: current.spec, expert: current.expert })
-    if (drafts.size > maxProjects) drafts.delete(drafts.keys().next().value!)
+    if (drafts.size > maxProjects) discardTemporary(drafts.keys().next().value!)
   }, [current, dirty, previous, projectId])
 
   function change(patch: Partial<EditorState>, fields?: Partial<Scenario>, group = '') {
@@ -51,6 +63,7 @@ export function useBuilderHistory(projectId: string, initial: () => EditorState)
         before: merge ? state.before : append(state.before, state.current),
         after: [],
         previous: state.previous,
+        alternate: state.alternate,
         dirty: true,
         group,
         time,
@@ -75,18 +88,22 @@ export function useBuilderHistory(projectId: string, initial: () => EditorState)
   }
 
   function clear() {
-    drafts.delete(projectId)
-    setHistory((state) => ({ ...state, dirty: false, previous: undefined, group: '' }))
+    discardTemporary(projectId)
+    setHistory((state) => ({ ...state, dirty: false, previous: undefined, alternate: undefined, group: '' }))
   }
 
   return {
     current,
     previous,
+    alternate: history.alternate,
     dirty,
     change,
     travel,
     clear,
-    overwrite: () => setHistory((state) => ({ ...state, previous: undefined, dirty: true })),
+    overwrite: () => {
+      fallback.delete(projectId)
+      setHistory((state) => ({ ...state, previous: undefined, alternate: undefined, dirty: true }))
+    },
     canUndo: !!before.length,
     canRedo: !!after.length,
   }

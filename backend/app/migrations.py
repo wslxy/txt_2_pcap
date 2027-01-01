@@ -7,7 +7,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BUSY_MS = 500
 RETRIES = 4
 
@@ -59,6 +59,15 @@ def _lifecycle(db: sqlite3.Connection) -> None:
     db.execute("UPDATE schema_version SET version=2")
 
 
+def _drafts(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE draft_versions(
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        draft_id TEXT NOT NULL, revision INTEGER NOT NULL, name TEXT NOT NULL,
+        updated_at TEXT NOT NULL, doc TEXT NOT NULL,
+        PRIMARY KEY(project_id, draft_id, revision))""")
+    db.execute("UPDATE schema_version SET version=3")
+
+
 def migrate(db: sqlite3.Connection, path: Path) -> None:
     old = version(db)
     if old < SCHEMA_VERSION and db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
@@ -69,11 +78,12 @@ def migrate(db: sqlite3.Connection, path: Path) -> None:
                 raise sqlite3.DatabaseError("数据库备份校验失败")
     db.execute("PRAGMA journal_mode=WAL")
     begin_write(db)
-    for step in (_baseline, _lifecycle)[version(db) :]:
+    for step in (_baseline, _lifecycle, _drafts)[version(db) :]:
         step(db)
     # Catch incompatible legacy tables within the same transaction as the DDL.
     db.execute("SELECT id,doc FROM projects LIMIT 0")
     db.execute("SELECT id,project_id,doc FROM templates LIMIT 0")
     db.execute("SELECT id,project_id,doc,summary FROM tasks LIMIT 0")
+    db.execute("SELECT project_id,draft_id,revision,name,updated_at,doc FROM draft_versions LIMIT 0")
     if version(db) != SCHEMA_VERSION or db.execute("PRAGMA foreign_key_check").fetchone():
         raise sqlite3.DatabaseError("数据库结构或项目关联校验失败")

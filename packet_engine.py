@@ -128,6 +128,9 @@ class SessionSpec(BaseModel):
     response_headers: str = Field(default="", max_length=65535)
     request_body: Body = ""
     response_body: Body = "hello"
+    request_hex: str | None = Field(default=None, max_length=3 * MAX_PAYLOAD)
+    response_hex: str | None = Field(default=None, max_length=3 * MAX_PAYLOAD)
+    http_mode: Literal["pair", "request", "response"] = "pair"
     response_status: int = Field(default=200, ge=100, le=599)
     auto_content_length: bool = True
     exchanges: list[HttpExchange] = Field(default_factory=list, max_length=31)
@@ -154,6 +157,36 @@ class SessionSpec(BaseModel):
             raise ValueError("客户端和服务端的 IP 地址版本必须一致")
         if self.protocol == "arp" and self.ipv6:
             raise ValueError("ARP 仅适用于 IPv4")
+        if self.http_mode != "pair" and (self.protocol != "http" or self.exchanges or self.http_pipelining):
+            raise ValueError("单向 HTTP 仅支持一轮消息，请关闭流水线并移除附加轮次")
+        # Remove inactive input from saved snapshots as well as from the wire. A
+        # binary-only API request must never acquire the historical sample reply.
+        if self.http_mode == "request":
+            self.response_body = self.response_headers = ""
+            self.response_status = 200
+        if self.http_mode == "response":
+            self.request_body = self.request_headers = self.host = ""
+            self.method, self.url = "GET", "/"
+        if self.request_hex is not None:
+            self.request_body = ""
+            if self.response_hex is None and "response_body" not in self.model_fields_set:
+                self.response_body = ""
+                if self.protocol == "udp" and "reply" not in self.model_fields_set:
+                    self.reply = False
+        if self.response_hex is not None:
+            self.response_body = ""
+        for value in (self.request_hex, self.response_hex):
+            if value is None:
+                continue
+            if self.protocol not in ("tcp", "udp"):
+                raise ValueError("HEX 载荷只适用于 TCP 或 UDP")
+            try:
+                size = len(bytes.fromhex(value))
+            except ValueError as exc:
+                raise ValueError("HEX 载荷请使用成对的十六进制字节，可用空格分隔") from exc
+            limit = MAX_DATAGRAM if self.protocol == "udp" else MAX_PAYLOAD
+            if size > limit:
+                raise ValueError(f"HEX 载荷长度超过 {limit} 字节")
         if self.exchanges:
             if self.protocol != "http" or not self.auto_content_length:
                 raise ValueError("多轮会话要求 HTTP 自动计算消息长度")
@@ -300,9 +333,20 @@ def _http_message(spec: SessionSpec, response: bool, method: str) -> bytes:
     return result
 
 
+def _payload(spec: SessionSpec, reverse: bool) -> bytes:
+    raw = spec.response_hex if reverse else spec.request_hex
+    if raw is not None:
+        return bytes.fromhex(raw)
+    return (spec.response_body if reverse else spec.request_body).encode()
+
+
 def _tcp_messages(spec: SessionSpec) -> tuple[bytes, bytes]:
     if spec.protocol == "http":
+        if spec.http_mode == "response":
+            return b"", _http_message(spec, True, "")
         request = _http_message(spec, False, spec.method)
+        if spec.http_mode == "request":
+            return request, b""
         method = request.split(b" ", 1)[0].decode("ascii")
         return request, _http_message(spec, True, method)
     if spec.protocol == "mqtt":
@@ -323,7 +367,7 @@ def _tcp_messages(spec: SessionSpec) -> tuple[bytes, bytes]:
         request = struct.pack("!HHHBBHH", 1, 0, 6, spec.modbus_unit, 3, spec.modbus_register, 1)
         response = struct.pack("!HHHBBBH", 1, 0, 5, spec.modbus_unit, 3, 2, spec.modbus_value)
         return request, response
-    return spec.request_body.encode(), spec.response_body.encode()
+    return _payload(spec, False), _payload(spec, True)
 
 
 def _ether(spec: SessionSpec, reverse: bool) -> Packet:
@@ -459,8 +503,8 @@ def _udp(spec: SessionSpec, rng: random.Random) -> list[Packet]:
         request = DNS(id=transaction_id, rd=1, qd=question)
         response = DNS(id=transaction_id, rd=1, ra=1, qr=1, qd=question, an=answer)
     else:
-        request = Raw(load=spec.request_body.encode())
-        response = Raw(load=spec.response_body.encode())
+        request = Raw(load=_payload(spec, False))
+        response = Raw(load=_payload(spec, True))
         if len(request) > MAX_DATAGRAM or (spec.reply and len(response) > MAX_DATAGRAM):
             raise ValueError(f"UDP 载荷上限为 {MAX_DATAGRAM} 字节")
     packets = [_network(spec, False) / UDP(sport=source_port, dport=destination_port) / request]

@@ -57,4 +57,4 @@ def test_readiness_reports_schema_and_writable_artifacts(tmp_path):
     assert ready["ready"] is True
     assert ready["database"] is True
     assert ready["artifacts_writable"] is True
-    assert ready["schema_version"] == 2
+    assert ready["schema_version"] == 3

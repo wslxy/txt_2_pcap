@@ -825,11 +825,20 @@ def _message_end(data: bytes, pos: int, response: bool, head: bool) -> int:
 def _http_stream(checks, segments, request: bytes, response: bytes, expected: SessionSpec | None):
     methods = []
     responses = 0
+    mode = expected.http_mode if expected else None
     for reverse, data in enumerate((request, response)):
         group = segments[reverse]
+        omitted = mode == ("request" if reverse else "response")
+        if omitted and group:
+            checks.add("failed", group[0][0]["index"], "http.unexpected_payload", "该方向无应用载荷",
+                       len(data), "单向 HTTP 出现额外数据", "检查逐包载荷或改为双向模式")
         if not group:
-            if expected:
+            if expected and not omitted:
                 checks.add("failed", None, "http.payload", "双向载荷", "缺失", "消息缺失", "检查请求与响应是否完整")
+            else:
+                side = "响应" if reverse else "请求"
+                checks.add("skipped", None, "http.pairing", "完整的请求和响应", f"缺少{side}",
+                           f"未提供 HTTP {side}，无法检查请求与响应的配对", "需要配对验证时请提供双向 HTTP 原文")
             continue
         if not data:
             continue
@@ -868,7 +877,7 @@ def _http_stream(checks, segments, request: bytes, response: bytes, expected: Se
                 row['layers']['HTTP'] = dict(matches[0])
                 if len(matches) > 1:
                     row['layers']['HTTP'].update(multiple=True, message_count=len(matches))
-    if methods and responses != len(methods):
+    if methods and responses != len(methods) and mode != "request":
         checks.add('failed' if expected else 'warning', segments[0][0][0]['index'], 'http.exchange_count',
                    len(methods), responses, 'HTTP 请求与最终响应数量不同', '核对临时响应及缺失的会话数据')
 
@@ -1275,7 +1284,7 @@ def tshark_info() -> dict:
     return dict(_tshark_version(binary))
 
 
-def _external(path: Path, requested: bool, checks: _Checks, rows: list[dict]) -> dict:
+def _external(path: Path | bytes, requested: bool, checks: _Checks, rows: list[dict]) -> dict:
     result = {**tshark_info(), "requested": requested, "args": [], "exit_code": None,
               "external_mismatches": [], "mismatch_count": 0, "compared_fields": {}, "unchecked_fields": {}}
     binary = _tshark_path() if requested and result["available"] else None
@@ -1296,15 +1305,20 @@ def _external(path: Path, requested: bool, checks: _Checks, rows: list[dict]) ->
         args.extend(("-e", field_name))
     result["args"] = ["tshark", *args]
     try:
-        with path.open("rb") as stream:
-            data = stream.read(MAX_CAPTURE_SIZE + 1)
+        if isinstance(path, bytes):
+            data = path
+        else:
+            with path.open("rb") as stream:
+                data = stream.read(MAX_CAPTURE_SIZE + 1)
         if len(data) > MAX_CAPTURE_SIZE:
             checks.add("failed", None, "tshark.input_size", MAX_CAPTURE_SIZE, len(data), "文件大小超出上限")
             return result
         completed = subprocess.run([binary, *args], input=data, capture_output=True, timeout=15,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
         stderr = completed.stderr.decode("utf-8", "replace")
-        result.update(exit_code=completed.returncode, stderr=stderr.replace(str(path.resolve()), path.name)[:1024])
+        if not isinstance(path, bytes):
+            stderr = stderr.replace(str(path.resolve()), path.name)
+        result.update(exit_code=completed.returncode, stderr=stderr[:1024])
         if checks.check(None, "tshark.exit_code", 0, completed.returncode, "检查 tshark 错误输出"):
             result.update(compare_fields(rows, completed.stdout.decode("utf-8", "replace"), checks))
     except (OSError, subprocess.TimeoutExpired):
@@ -1436,10 +1450,10 @@ def _capture_summary(rows: list[dict], checks: _Checks, spec: SessionSpec | None
     }
 
 
-def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_tshark: bool = False,
+def validate_pcap(path: str | Path | bytes, *, expected: SessionSpec | None = None, use_tshark: bool = False,
                   include_dump: bool = True, capture_frames: list[bytes] | None = None) -> ValidationReport:
-    """Validate on-disk bytes, returning a JSON-serializable report even for broken files."""
-    path = Path(path)
+    """Verify a capture file or an immutable in-memory copy, including damaged inputs."""
+    path = path if isinstance(path, bytes) else Path(path)
     checks = _Checks()
     rows, raw_frames = [], []
     origins = {}
@@ -1512,13 +1526,15 @@ def validate_pcap(path: str | Path, *, expected: SessionSpec | None = None, use_
         scope_warnings.append("PCAPNG 简单包块缺少时间戳，显示时间沿用前一帧或零")
     if "http.utf8" in checks.unchecked:
         scope_warnings.append("部分 HTTP 正文经过内容编码，未解码检查字符集")
-    if any(field.startswith("http.") and field != "http.utf8" for field in checks.unchecked):
+    if "http.pairing" in checks.unchecked:
+        scope_warnings.append("仅检查已提供的单向 HTTP 消息，无法验证请求与响应的配对")
+    if any(field.startswith("http.") and field not in {"http.utf8", "http.pairing"} for field in checks.unchecked):
         scope_warnings.append("部分 HTTP 消息的长度或传输编码需人工核对")
     if any(field.startswith("websocket.") for field in checks.unchecked):
         scope_warnings.append("部分 WebSocket 语义未检查，请核对协议版本、协商的扩展及分片是否完整。")
     if external["unchecked_fields"] or (use_tshark and external["exit_code"] is None):
         scope_warnings.append("TShark 未完成全部字段对照，详见运行信息")
-    if any(row.get("protocol") == "HTTP" for row in rows):
+    if "http.pairing" not in checks.unchecked and any(row.get("protocol") == "HTTP" for row in rows):
         scope_warnings.append("HTTP/1.x 按请求顺序配对，分块与定长正文按重组字节校验")
     partial = bool(checks.unchecked - {"tshark"}) or bool(use_tshark and external["exit_code"] is None)
     return {

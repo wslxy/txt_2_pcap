@@ -1,0 +1,67 @@
+.file-tools,
+.file-tools .panel,
+.file-tools .field,
+.tool-results li > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.file-tools fieldset {
+  margin: 0;
+}
+.tool-fields {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+.tool-flow {
+  grid-column: span 2;
+}
+.tool-name {
+  flex: 1 1 220px;
+  max-width: 420px;
+}
+.tool-results {
+  margin: 0;
+  padding: 0;
+}
+.tool-results li {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+  gap: 12px;
+}
+.tool-stats,
+.tool-results .muted,
+.file-tools small {
+  font-size: 14px;
+}
+.tool-done {
+  color: var(--success);
+}
+.file-tools progress {
+  accent-color: var(--accent);
+}
+@media (max-width: 900px) {
+  .tool-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 560px) {
+  .tool-fields {
+    gap: 10px;
+  }
+  .file-tools .segments button {
+    padding: 8px;
+    font-size: 14px;
+  }
+  .tool-fields .field:has(select) {
+    grid-column: 1 / -1;
+  }
+  .tool-fields .field:has(input[type='search']) {
+    grid-column: 1 / -1;
+  }
+}

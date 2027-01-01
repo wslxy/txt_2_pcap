@@ -70,6 +70,9 @@ export interface Scenario {
   response_headers: string
   request_body: string
   response_body: string
+  http_mode: 'pair' | 'request' | 'response'
+  request_hex: string | null
+  response_hex: string | null
   response_status: number
   auto_content_length: boolean
   exchanges: HttpExchange[]
@@ -117,6 +120,9 @@ export const defaults: Scenario = {
   response_headers: '',
   request_body: '',
   response_body: 'hello',
+  http_mode: 'pair',
+  request_hex: null,
+  response_hex: null,
   response_status: 200,
   auto_content_length: true,
   exchanges: [],
@@ -141,7 +147,16 @@ export function scenarioWithDefaults(...sources: (Partial<Scenario> | undefined)
     if (!source) continue
     // Old saved sessions and projects can explicitly request an interval of zero.
     if (source.interval != null && source.capture_profile == null) spec.capture_profile = 'fixed'
+    if (source.protocol && source.protocol !== spec.protocol) {
+      spec.request_hex = null
+      spec.response_hex = null
+      spec.http_mode = 'pair'
+    }
+    if (source.request_body != null && source.request_hex == null) spec.request_hex = null
+    if (source.response_body != null && source.response_hex == null) spec.response_hex = null
     Object.assign(spec, source)
+    if (spec.request_hex != null) spec.request_body = ''
+    if (spec.response_hex != null) spec.response_body = ''
   }
   // A fresh edit always follows the visible packet times, including imported drafts.
   spec.tcp_clock = 'capture'

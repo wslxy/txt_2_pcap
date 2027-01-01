@@ -6,6 +6,7 @@ import { request } from './api'
 import { dateTime, kindNames, type TaskDetail } from './model'
 import { Downloads, Failure, Loading, Status } from './ui'
 import Timeline from './Timeline'
+import { Rebuild } from './Rebuild'
 
 function CaptureDigest({ digest }: { digest: string }) {
   const [message, setMessage] = useState('')
@@ -113,6 +114,8 @@ export default function TaskView({ projectId, selectProject }: Props) {
             <button type="button" className="btn small" onClick={() => selectProject(task.project_id)}>
               切换到所属项目
             </button>
+          ) : task.kind === 'validate' && task.status === 'success' && task.downloads.pcap ? (
+            <Rebuild taskId={task.id} projectId={projectId} sha256={task.capture_sha256} />
           ) : (
             task.kind === 'generate' && (
               <Link className="btn small" to="/builder" state={{ projectId, taskId: task.id }}>
@@ -135,6 +138,9 @@ export default function TaskView({ projectId, selectProject }: Props) {
           <Failure error={cancel.error} />
           <Failure error={retry.error} />
           <Downloads task={task} />
+          {'config_only' in task && !!task.config_only && (
+            <p className="scope-note">制品已移除。生成配置与日志仍在，可载入构造器重新生成。</p>
+          )}
           {task.capture_sha256 && <CaptureDigest key={task.id} digest={task.capture_sha256} />}
           {task.downloads.pcap && task.project_id === projectId && (
             <div className="row">

@@ -52,6 +52,8 @@ class ArchivedTask(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     packet_count: int = Field(ge=0)
+    favorite: bool = Field(default=False, strict=True)
+    config_only: bool = Field(default=False, strict=True)
     capture_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     total: int | None = None
     completed: int | None = None
@@ -67,6 +69,7 @@ class ArchivedTask(BaseModel):
 
 def copy_project(store: Store, project_id: str) -> dict:
     project = project_record(store.get_project(project_id))
+    project.pop("retention_days", None)
     project["name"] = project["name"][:115] + " 副本"
     templates = []
     for item in store.list_templates(project_id):
@@ -93,11 +96,15 @@ def _too_large() -> APIError:
     return APIError(413, "ARCHIVE_TOO_LARGE", "项目压缩包上限 64 MiB，展开上限 128 MiB，最多 4096 个条目")
 
 
-def export_project(store: Store, project_id: str) -> bytes:
+def export_project(store: Store, project_id: str, task_ids: set[str] | None = None) -> bytes:
     output = io.BytesIO()
     project = store.get_project(project_id)
     project["format_version"] = 1
     tasks = store.list_tasks(project_id)
+    if task_ids is not None:
+        tasks = [task for task in tasks if task["id"] in task_ids]
+        if len(tasks) != len(task_ids):
+            raise APIError(409, "ARCHIVE_CHANGED", "所选任务已变更或不在此项目中，请刷新后重选")
     if any(task["status"] in ACTIVE for task in tasks):
         raise APIError(409, "PROJECT_BUSY", "请在任务结束后再导出项目")
     total = 0
@@ -245,6 +252,9 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
         raise ValueError("归档制品名称重复")
     if record.capture_sha256 and (record.kind == "batch" or "pcap" not in record.file_keys):
         raise ValueError("抓包摘要缺少对应的单文件制品")
+    if record.config_only and (record.kind != "generate" or record.status != "success"
+                               or record.file_keys != ["config"] or record.capture_sha256 is not None):
+        raise ValueError("仅保留配置的记录只适用于成功的单次生成任务")
     source_data = _archived_upload(archive, record)
     task["sensitive_categories"] = sensitive_categories(encode(record.input_snapshot).encode())
     if record.kind == "validate" and record.random_seed is not None:
@@ -295,7 +305,7 @@ def _restore_task(archive: ZipFile, store: Store, record: ArchivedTask, project_
                     wire_status=report["wire_status"], semantic_status=report["semantic_status"],
                     sensitive_categories=sorted(set(task["sensitive_categories"]) | set(report["sensitive_categories"])),
                     validation_status=report["status"], filename=path.name)
-    elif record.status == "success":
+    elif record.status == "success" and not record.config_only:
         raise ValueError("成功任务缺少 PCAP 文件")
     elif "report" in task["files"]:
         report = _json(archive, _member(record.id, "report"))

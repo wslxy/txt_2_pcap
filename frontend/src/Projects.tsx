@@ -6,6 +6,9 @@ import { request, upload, useProjects } from './api'
 import { dateTime, scenarioWithDefaults, type Project, type Scenario } from './model'
 import { NetworkFields, TextField } from './Fields'
 import { Failure, ImportFile, Loading, Modal, SafeDownload, ShareSummary } from './ui'
+import { ExportParts } from './ExportParts'
+import { discardTemporary } from './builderHistory'
+import { forgetTransfers } from './handoff'
 
 interface Props {
   projectId: string
@@ -118,6 +121,9 @@ export default function Projects({ projectId, selectProject }: Props) {
     onSuccess: (result, action) => {
       if (result) saved(result)
       if (action.type === 'delete') {
+        discardTemporary(action.id)
+        forgetTransfers(action.id)
+        client.removeQueries({ queryKey: ['drafts', action.id] })
         if (action.id === projectId) selectProject('default')
         setRemoving(undefined)
         client.invalidateQueries({ queryKey: ['projects'] })
@@ -143,7 +149,8 @@ export default function Projects({ projectId, selectProject }: Props) {
         </div>
       </header>
       <p className="scope-note">
-        「导出 ZIP」包含原始抓包和明文配置，适合内部备份。对外提供统计时请使用「分享摘要」。
+        项目 ZIP
+        包含原始抓包和明文配置，不含本机草稿与回收站。对外提供统计请使用「分享摘要」。项目较大时可分组导出。
       </p>
       {manage.isPending && <Loading>正在处理项目…</Loading>}
       {!removing && <Failure error={manage.error} />}
@@ -187,6 +194,7 @@ export default function Projects({ projectId, selectProject }: Props) {
                     <Download />
                     导出 ZIP
                   </SafeDownload>
+                  <ExportParts projectId={p.id} />
                   <ShareSummary path={'/projects/' + p.id} />
                   {p.id !== 'default' && (
                     <button
@@ -238,7 +246,10 @@ export default function Projects({ projectId, selectProject }: Props) {
       {removing && (
         <Modal title="删除项目" close={() => setRemoving(undefined)}>
           <div className="stack">
-            <p>确认删除「{removing.name}」及其模板、任务记录和文件？</p>
+            <p>
+              确认永久删除「{removing.name}
+              」及其模板、本机草稿、全部任务、回收站和文件？收藏保护中的任务需先取消收藏。
+            </p>
             <Failure error={manage.error} />
             <div className="row end">
               <button className="btn" type="button" onClick={() => setRemoving(undefined)}>

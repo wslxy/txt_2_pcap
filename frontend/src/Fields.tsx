@@ -402,6 +402,69 @@ function HttpFields({ spec: s, update, response }: FieldSet & { response: boolea
   )
 }
 
+function DataBody({ spec, update, response }: FieldSet & { response: boolean }) {
+  const label = response ? '响应载荷' : '请求载荷'
+  const hex = response ? spec.response_hex : spec.request_hex
+  const body = response ? spec.response_body : spec.request_body
+  const change = (text: string, bytes: string | null) =>
+    update(
+      response ? { response_body: text, response_hex: bytes } : { request_body: text, request_hex: bytes },
+    )
+  const [error, setError] = useState('')
+  function toggle() {
+    if (hex == null) {
+      const bytes = Array.from(new TextEncoder().encode(body), (n) => n.toString(16).padStart(2, '0')).join(
+        ' ',
+      )
+      change('', bytes)
+      setError('')
+      return
+    }
+    try {
+      if (
+        hex
+          .trim()
+          .split(/\s+/)
+          .some((s) => s.length % 2 || /[^a-f0-9]/i.test(s))
+      )
+        throw Error()
+      const bytes = Uint8Array.from(hex.match(/[a-fA-F0-9]{2}/g) ?? [], (value) => parseInt(value, 16))
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+      change(text, null)
+      setError('')
+    } catch {
+      setError('无法无损转换为 UTF-8，请继续用 HEX 编辑。')
+    }
+  }
+  return (
+    <div>
+      {hex == null ? (
+        <Body label={label} value={body} change={(value) => change(value, null)} />
+      ) : (
+        <label className="field">
+          {label} HEX
+          <textarea
+            className="mono"
+            aria-label={label + ' HEX'}
+            value={hex}
+            rows={4}
+            spellCheck={false}
+            onChange={(e) => {
+              setError('')
+              change('', e.target.value)
+            }}
+          />
+          <small>成对的十六进制字节，可用空格分隔。</small>
+        </label>
+      )}
+      <button type="button" className="link" onClick={toggle}>
+        {label}转为{hex == null ? ' HEX' : ' UTF-8'}
+      </button>
+      {error && hex != null && <p role="alert">{error}</p>}
+    </div>
+  )
+}
+
 function OtherFields({ spec: s, update }: FieldSet) {
   const protocol = s.protocol
   const ipv6 = s.client_ip.includes(':')
@@ -486,15 +549,12 @@ function OtherFields({ spec: s, update }: FieldSet) {
           change={(reply) => update({ reply })}
         />
       )}
-      {['udp', 'icmp', 'tcp'].includes(protocol) && (
+      {protocol === 'icmp' && (
         <Body label="请求载荷" value={s.request_body} change={(request_body) => update({ request_body })} />
       )}
+      {(protocol === 'tcp' || protocol === 'udp') && <DataBody spec={s} update={update} response={false} />}
       {(protocol === 'tcp' || (protocol === 'udp' && s.reply)) && (
-        <Body
-          label="响应载荷"
-          value={s.response_body}
-          change={(response_body) => update({ response_body })}
-        />
+        <DataBody spec={s} update={update} response />
       )}
     </div>
   )
@@ -601,16 +661,53 @@ function Exchanges({ spec, update }: FieldSet) {
 export function ScenarioEditor({ spec, update }: FieldSet) {
   const [active, setActive] = useState('网络')
   const tabs = ['网络']
-  if (spec.protocol === 'http') tabs.push('请求', '响应')
-  else if (spec.protocol !== 'tcp') tabs.push(spec.protocol.toUpperCase())
+  if (spec.protocol === 'http') {
+    if (spec.http_mode !== 'response') tabs.push('请求')
+    if (spec.http_mode !== 'request') tabs.push('响应')
+  } else if (spec.protocol !== 'tcp') tabs.push(spec.protocol.toUpperCase())
   else if (spec.tcp_mode === 'full') tabs.push('载荷')
   if (['http', 'tcp', 'mqtt', 'modbus'].includes(spec.protocol)) tabs.push('TCP')
-  if (spec.protocol === 'http') tabs.push('多轮')
+  if (spec.protocol === 'http' && spec.http_mode === 'pair') tabs.push('多轮')
   const tab = tabs.includes(active) ? active : '网络'
   return (
     <section className="panel editor">
       <Tabs items={tabs} value={tab} change={setActive} />
-      <div className="panel-body">
+      <div className="panel-body stack">
+        {spec.protocol === 'http' && (tab === '网络' || tab === '请求' || tab === '响应') && (
+          <label className="field">
+            HTTP 消息方向
+            <select
+              aria-label="HTTP 消息方向"
+              value={spec.http_mode}
+              disabled={!!(spec.overrides.length || spec.exchanges.length || spec.http_pipelining)}
+              onChange={(event) => {
+                const http_mode = event.target.value as Scenario['http_mode']
+                update({
+                  http_mode,
+                  ...(http_mode === 'request'
+                    ? { response_body: '', response_headers: '', response_status: 200 }
+                    : {}),
+                  ...(http_mode === 'response'
+                    ? { request_body: '', request_headers: '', method: 'GET', url: '/', host: '' }
+                    : {}),
+                })
+              }}
+            >
+              <option value="pair">请求和响应</option>
+              <option value="request">仅请求</option>
+              <option value="response">仅响应</option>
+            </select>
+            <small>
+              {spec.overrides.length || spec.exchanges.length || spec.http_pipelining
+                ? '清空逐包编辑和附加轮次后可切换。'
+                : spec.http_mode !== 'pair'
+                  ? '仅写入一侧 HTTP 内容，TCP 握手、确认和关闭仍保留。'
+                  : !spec.response_headers && spec.response_body === 'hello' && spec.response_status === 200
+                    ? '将写入示例响应 200 OK / hello。切为单向会清空另一侧内容。'
+                    : '切为单向会清空另一侧内容，误操作可撤销。'}
+            </small>
+          </label>
+        )}
         {tab === '网络' ? (
           <NetworkFields spec={spec} update={update} />
         ) : tab === 'TCP' ? (

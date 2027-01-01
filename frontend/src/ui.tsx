@@ -14,8 +14,10 @@ import {
 } from 'lucide-react'
 import { ApiError, apiUrl, useHealth } from './api'
 import { statusNames, valueText, type Task } from './model'
+import { useLanguage } from './language'
 
 export function Status({ value }: { value: keyof typeof statusNames }) {
+  const en = useLanguage() === 'en'
   const Icon =
     value === 'success' || value === 'passed'
       ? CircleCheck
@@ -27,7 +29,7 @@ export function Status({ value }: { value: keyof typeof statusNames }) {
   return (
     <span className={'status ' + value}>
       <Icon size={16} />
-      {statusNames[value] || value}
+      {en ? value[0].toUpperCase() + value.slice(1) : statusNames[value] || value}
     </span>
   )
 }
@@ -75,6 +77,15 @@ export function Tabs<T extends string>({
   value: T
   change: (value: T) => void
 }) {
+  const en = useLanguage() === 'en'
+  const tabs: Record<string, string> = {
+    全部: 'All',
+    生成: 'Generated',
+    验证: 'Validated',
+    批量: 'Batch',
+    协议字段: 'Fields',
+    验证结果: 'Checks',
+  }
   return (
     <div className="tabs">
       {items.map((item) => (
@@ -85,7 +96,7 @@ export function Tabs<T extends string>({
           aria-pressed={item === value}
           onClick={() => change(item)}
         >
-          {item}
+          {en && Object.hasOwn(tabs, item) ? tabs[item] : item}
         </button>
       ))}
     </div>
@@ -162,6 +173,16 @@ const fileLabels: Record<string, string> = {
   manifest: '清单 JSON',
 }
 export function Downloads({ task }: { task: Task }) {
+  const en = useLanguage() === 'en'
+  const english: Record<string, string> = {
+    pcap: 'PCAP',
+    classic: 'Convert to PCAP',
+    config: 'Config JSON',
+    report: 'Report JSON',
+    markdown: 'Report Markdown',
+    zip: 'Batch ZIP',
+    manifest: 'Manifest JSON',
+  }
   return (
     <>
       <div className="row">
@@ -175,7 +196,13 @@ export function Downloads({ task }: { task: Task }) {
                 filename={task.artifacts?.[key]?.filename}
               >
                 <Download />
-                {key === 'pcap' && task.filename?.endsWith('.pcapng') ? 'PCAPNG 原件' : label}
+                {key === 'pcap' && task.filename?.endsWith('.pcapng')
+                  ? en
+                    ? 'Original PCAPNG'
+                    : 'PCAPNG 原件'
+                  : en
+                    ? english[key]
+                    : label}
               </SafeDownload>
             ),
         )}
@@ -183,8 +210,11 @@ export function Downloads({ task }: { task: Task }) {
       </div>
       {!!task.sensitive_categories?.length && (
         <p className="scope-note sensitive-notice">
-          可能含有{task.sensitive_categories.join('、')}
-          。原始文件、配置和完整报告可能保留明文，分享时请选「分享摘要」。
+          {en
+            ? 'Files, configurations and full reports may contain private data. Use the summary for sharing.'
+            : '可能含有' +
+              task.sensitive_categories.join('、') +
+              '。原始文件、配置和完整报告可能保留明文，分享时请选「分享摘要」。'}
         </p>
       )}
     </>
@@ -192,23 +222,26 @@ export function Downloads({ task }: { task: Task }) {
 }
 
 export function ShareSummary({ path }: { path: string }) {
+  const en = useLanguage() === 'en'
   const [show, setShow] = useState(false)
   return (
     <>
       <button type="button" className="btn small" onClick={() => setShow(true)}>
         <ShieldCheck />
-        分享摘要
+        {en ? 'Share summary' : '分享摘要'}
       </button>
       {show && (
-        <Modal title="分享摘要" close={() => setShow(false)}>
+        <Modal title={en ? 'Share summary' : '分享摘要'} close={() => setShow(false)}>
           <div className="stack">
             <p>
-              仅导出任务和协议统计、检查范围及敏感类别。单个报文任务还列出最多 100
-              条检查记录的包号、规则分类和状态。
+              {en
+                ? 'Includes counts, protocol types and check coverage. Single tasks also include up to 100 findings with packet numbers.'
+                : '仅导出任务和协议统计、检查范围及敏感类别。单个报文任务还列出最多 100 条检查记录的包号、规则分类和状态。'}
             </p>
             <p className="scope-note">
-              不包含
-              PCAP、任务名、地址、正文、配置、日志和原始字段值。摘要无法还原项目。下载前请确认统计信息也适合分享。
+              {en
+                ? 'Excludes captures, names, addresses, payloads, settings, logs and raw field values. Review the statistics before sharing.'
+                : '不包含 PCAP、任务名、地址、正文、配置、日志和原始字段值。摘要无法还原项目。下载前请确认统计信息也适合分享。'}
             </p>
             <div className="row end">
               <SafeDownload
@@ -216,14 +249,14 @@ export function ShareSummary({ path }: { path: string }) {
                 href={path + '/share?format=json'}
                 filename="studio-summary.json"
               >
-                下载摘要 JSON
+                {en ? 'Download summary JSON' : '下载摘要 JSON'}
               </SafeDownload>
               <SafeDownload
                 className="btn small primary"
                 href={path + '/share?format=md'}
                 filename="studio-summary.md"
               >
-                下载摘要 Markdown
+                {en ? 'Download summary Markdown' : '下载摘要 Markdown'}
               </SafeDownload>
             </div>
           </div>
@@ -328,6 +361,7 @@ export function SafeDownload({
 }
 
 export function TsharkOption({ checked, change }: { checked: boolean; change: (value: boolean) => void }) {
+  const en = useLanguage() === 'en'
   const health = useHealth()
   const tshark = health.data?.tshark
   return (
@@ -338,15 +372,21 @@ export function TsharkOption({ checked, change }: { checked: boolean; change: (v
         onChange={(event) => change(event.target.checked)}
         disabled={!tshark?.available && !checked}
       />
-      tshark 增强验证
+      {en ? 'TShark cross-check' : 'tshark 增强验证'}
       <span className="muted">
         {health.isPending
-          ? '检测中'
+          ? en
+            ? 'Checking'
+            : '检测中'
           : health.isError
-            ? '探测失败'
+            ? en
+              ? 'Check failed'
+              : '探测失败'
             : tshark?.available
               ? tshark.version
-              : String(tshark?.reason || '本机未检测到 tshark')}
+              : en
+                ? 'TShark unavailable'
+                : String(tshark?.reason || '本机未检测到 tshark')}
       </span>
     </label>
   )

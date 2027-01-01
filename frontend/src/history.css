@@ -1,0 +1,116 @@
+.history-name,
+.history-row-actions,
+.history-items li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.history-row-actions {
+  justify-content: end;
+}
+.history-name .file-link {
+  min-width: 0;
+}
+.history-name .history-pin {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.history-pin[aria-pressed='true'] {
+  color: #946300;
+}
+.history-danger {
+  color: var(--danger);
+}
+.history-space {
+  justify-content: space-between;
+  font-size: 14px;
+  color: var(--muted);
+}
+.history-size {
+  display: block;
+  font-size: 12px;
+}
+.history-tools {
+  font-size: 14px;
+  padding: 0 0 10px;
+  min-height: 46px;
+}
+.history-tools .check-row {
+  padding-block: 5px;
+}
+.history-items,
+.history-skipped {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 14px;
+  max-height: min(30vh, 265px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  border-block: 1px solid var(--line);
+}
+.history-items li {
+  padding: 10px 5px;
+  justify-content: space-between;
+}
+.history-items li + li {
+  border-top: 1px solid var(--line);
+}
+.history-items li > div:first-child {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.history-items li > span {
+  flex-shrink: 0;
+}
+.history-items code,
+.history-items small,
+.history-skipped {
+  color: var(--muted);
+}
+.history-skipped {
+  padding: 8px 0;
+}
+.history-skipped summary {
+  cursor: pointer;
+}
+.history-trash {
+  max-height: none;
+}
+.history-dialog .error {
+  margin: 0;
+}
+.history-page .task-table td .icon-btn {
+  width: 29px;
+  height: 29px;
+}
+@media (max-width: 768px) {
+  .history-page .task-table tbody tr {
+    grid-template-areas: 'name name name' 'tags state state' 'count download download' 'time time time';
+  }
+  .history-page .task-table td:nth-child(4) {
+    white-space: nowrap;
+  }
+  .history-page .task-table td:nth-child(5) {
+    display: flex;
+    gap: 8px;
+  }
+  .history-page .task-table tbody tr td .file-link {
+    flex: 1;
+    justify-content: start;
+  }
+  .history-page .task-table td .icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+  .history-trash li {
+    align-items: start;
+    flex-direction: column;
+  }
+  .history-page .task-table td:first-child .duplicate-link {
+    font-size: 12px;
+  }
+}

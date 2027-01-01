@@ -330,49 +330,112 @@ function ipv4(input: string) {
 function address(value: number) {
   return [24, 16, 8, 0].map((shift) => (value >>> shift) & 255).join('.')
 }
+export function ipv6Info(input: string, bits: string): [string, string][] {
+  if (!/^[0-9]{1,3}$/.test(bits) || Number(bits) > 128) throw new Error('IPv6 前缀长度应在 0 到 128 之间')
+  if (!/^[a-f0-9:.]{2,45}$/i.test(input) || !input.includes(':')) throw new Error('请填写有效的 IPv6 地址')
+  // Parsing a bracketed address canonicalizes it without performing any network request.
+  let canonical: string
+  try {
+    canonical = new URL('http://[' + input + ']/').hostname.slice(1, -1)
+  } catch {
+    throw new Error('请填写有效的 IPv6 地址')
+  }
+  const [a, b] = canonical.split('::')
+  const head = a ? a.split(':') : [],
+    tail = b ? b.split(':') : []
+  const words = [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail].map((s) =>
+    s.padStart(4, '0'),
+  )
+  const full = words.join(':')
+  const number = BigInt('0x' + words.join(''))
+  const size = 1n << BigInt(128 - Number(bits)),
+    network = (number / size) * size
+  const format = (n: bigint) =>
+    new URL('http://[' + n.toString(16).padStart(32, '0').match(/.{4}/g)!.join(':') + ']/').hostname.slice(
+      1,
+      -1,
+    )
+  return [
+    ['压缩地址', canonical],
+    ['完整地址', full],
+    ['无符号整数', number.toString()],
+    ['网络前缀', format(network) + '/' + Number(bits)],
+    ['地址范围', format(network) + ' – ' + format(network + size - 1n)],
+    ['地址总数', size.toString()],
+  ]
+}
 function Subnet() {
+  const [v6, setV6] = useState(false)
+  const [address6, setAddress6] = useState('2001:db8::1')
+  const [bits6, setBits6] = useState('64')
   const [input, setInput] = useState('192.0.2.130')
   const [bits, setBits] = useState('26')
   let result
   try {
-    const value = /^\d+$/.test(input) ? Number(input) : ipv4(input)
-    if (value > 4294967295) throw new Error('IPv4 整数应在 0 到 4294967295 之间')
-    if (!/^\d+$/.test(bits) || Number(bits) > 32) throw new Error('前缀长度应在 0 到 32 之间')
-    const size = 2 ** (32 - Number(bits))
-    const network = Math.floor(value / size) * size
-    const end = network + size - 1
-    const reserved = size > 2 ? 1 : 0
-    result = (
-      <Result
-        values={[
-          ['IPv4 地址', address(value)],
-          ['无符号整数', value],
-          ['二进制', value.toString(2).padStart(32, '0').match(/.{8}/g)!.join(' ')],
-          ['子网掩码', address(2 ** 32 - size)],
-          ['网络前缀', address(network) + '/' + Number(bits)],
-          ['广播地址', size > 2 ? address(end) : '无专用广播地址'],
-          ['可用范围', address(network + reserved) + ' – ' + address(end - reserved)],
-          ['可用地址数', size - 2 * reserved],
-        ]}
-      />
-    )
+    if (v6) result = <Result values={ipv6Info(address6, bits6)} />
+    else {
+      const value = /^\d+$/.test(input) ? Number(input) : ipv4(input)
+      if (value > 4294967295) throw new Error('IPv4 整数应在 0 到 4294967295 之间')
+      if (!/^\d+$/.test(bits) || Number(bits) > 32) throw new Error('前缀长度应在 0 到 32 之间')
+      const size = 2 ** (32 - Number(bits))
+      const network = Math.floor(value / size) * size
+      const end = network + size - 1
+      const reserved = size > 2 ? 1 : 0
+      result = (
+        <Result
+          values={[
+            ['IPv4 地址', address(value)],
+            ['无符号整数', value],
+            ['二进制', value.toString(2).padStart(32, '0').match(/.{8}/g)!.join(' ')],
+            ['子网掩码', address(2 ** 32 - size)],
+            ['网络前缀', address(network) + '/' + Number(bits)],
+            ['广播地址', size > 2 ? address(end) : '无专用广播地址'],
+            ['可用范围', address(network + reserved) + ' – ' + address(end - reserved)],
+            ['可用地址数', size - 2 * reserved],
+          ]}
+        />
+      )
+    }
   } catch (e) {
     result = <Failure error={e} />
   }
   return (
     <>
-      <div className="extra-pair">
-        <label className="field">
-          IPv4 或十进制整数
-          <input value={input} onChange={(e) => setInput(e.target.value.trim())} />
-        </label>
-        <label className="field">
-          CIDR 前缀长度
-          <input value={bits} onChange={(e) => setBits(e.target.value)} />
-        </label>
+      <div className="segments row" role="group" aria-label="地址类型">
+        <button type="button" aria-pressed={!v6} onClick={() => setV6(false)}>
+          IPv4
+        </button>
+        <button type="button" aria-pressed={v6} onClick={() => setV6(true)}>
+          IPv6
+        </button>
       </div>
+      {v6 ? (
+        <div className="extra-pair">
+          <label className="field">
+            IPv6 地址
+            <input value={address6} onChange={(e) => setAddress6(e.target.value.trim())} />
+          </label>
+          <label className="field">
+            IPv6 前缀长度
+            <input value={bits6} onChange={(e) => setBits6(e.target.value)} />
+          </label>
+        </div>
+      ) : (
+        <div className="extra-pair">
+          <label className="field">
+            IPv4 或十进制整数
+            <input value={input} onChange={(e) => setInput(e.target.value.trim())} />
+          </label>
+          <label className="field">
+            CIDR 前缀长度
+            <input value={bits} onChange={(e) => setBits(e.target.value)} />
+          </label>
+        </div>
+      )}
       {result}
-      <p className="muted">/31 按点到点链路计算，/32 按单主机计算。</p>
+      <p className="muted">
+        {v6 ? 'IPv6 没有广播地址，地址数按整个前缀计算。' : '/31 按点到点链路计算，/32 按单主机计算。'}
+      </p>
     </>
   )
 }
@@ -556,8 +619,16 @@ function Filter() {
       ) : (
         <>
           <Result values={[['显示过滤器', expression]]} />
-          <label className="field sr-only" htmlFor="generated-filter">可复制的过滤器文本</label>
-          <input id="generated-filter" className="mono filter-copy-value" value={expression} readOnly aria-label="可复制的 Wireshark 过滤器" />
+          <label className="field sr-only" htmlFor="generated-filter">
+            可复制的过滤器文本
+          </label>
+          <input
+            id="generated-filter"
+            className="mono filter-copy-value"
+            value={expression}
+            readOnly
+            aria-label="可复制的 Wireshark 过滤器"
+          />
           <div className="row">
             <button
               className="btn"
@@ -580,7 +651,7 @@ function Filter() {
   )
 }
 
-function LabPanel({ lab }: { lab: Lab }) {
+export function LabPanel({ lab }: { lab: Lab }) {
   switch (lab) {
     case 'TCP 握手':
       return <Sequence http={false} />
@@ -622,7 +693,11 @@ export default function Knowledge() {
         <Link
           className="btn primary"
           to="/builder"
-          state={{ fromKnowledge: true, scenario: article.scenario || { protocol: 'http' }, name: article.title }}
+          state={{
+            fromKnowledge: true,
+            scenario: article.scenario || { protocol: 'http' },
+            name: article.title,
+          }}
         >
           构造示例
           <ArrowRight />

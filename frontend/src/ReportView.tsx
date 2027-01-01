@@ -97,8 +97,52 @@ export default function ReportView({ report, packets, select }: Props) {
   const checks = report.checks
     .filter((check) => !filter || check.status === filter)
     .sort((a, b) => states.indexOf(a.status) - states.indexOf(b.status))
+  const issue =
+    report.checks.find((c) => c.status === 'failed') ||
+    report.checks.find((c) => c.status === 'warning') ||
+    missing[0]
+  const bad = report.counts.failed > 0 || !report.passed
+  const partial = report.semantic_status === 'partial'
+  const result = bad
+    ? report.packet_count
+      ? '文件已读入，但有检查失败'
+      : '文件未能读出有效报文'
+    : partial
+      ? '可以查看已解析的内容，部分协议尚未核实'
+      : report.counts.warning
+        ? '可以打开，建议复核警告'
+        : '文件已读入，已执行的检查通过'
+  const tshark = report.tshark
   return (
     <div className="panel-body stack">
+      <div
+        className="verdict"
+        data-tone={bad ? 'bad' : partial || report.counts.warning ? 'partial' : 'good'}
+      >
+        <strong>{result}</strong>
+        {issue && (
+          <p>
+            {issue.packet ? '第 ' + issue.packet + ' 包 · ' : ''}
+            {issue.message || issue.field}
+          </p>
+        )}
+        {issue?.suggestion && <p>{issue.suggestion}</p>}
+        {issue?.packet && available.has(issue.packet) && (
+          <button type="button" className="link" onClick={() => select(issue.packet!)}>
+            检查原包 #{issue.packet}
+          </button>
+        )}
+        <small>
+          {tshark?.requested
+            ? tshark.exit_code === 0
+              ? tshark.mismatch_count
+                ? 'TShark 已读取，存在字段差异'
+                : 'TShark 已读取，请结合协议检查范围判断'
+              : 'TShark 未完成外部复核'
+            : '本次未请求 TShark 外部复核'}{' '}
+          · {report.capture_summary?.source === 'synthetic' ? '离线合成样本' : '文件来源未核实'}
+        </small>
+      </div>
       <div className="row">
         <strong>校验结果</strong>
         {report.semantic_status === 'partial' ? (

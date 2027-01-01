@@ -171,6 +171,7 @@ class BatchQueue:
             task = self.store.new_task(
                 "batch", job.project_id, job.name, snapshot, job.seed, job.template_id,
                 status="queued", total=len(rows), items=[], **_progress([]),
+                **({"source_task_id": resume["id"]} if resume else {}),
             )
             key = task["id"]
             control = self.controls[key] = _Control()
@@ -547,14 +548,15 @@ def register_batches(app: FastAPI, store: Store):
 
     @app.get("/api/batches/{task_id}/items/{index}")
     def inspect_item(task_id: str, index: int):
-        with preview_slots:
+        with preview_slots, store.hold_files(task_id):
             data, spec = _read_capture(store, queue.get(task_id), index)
             inspect = inspect_bytes if len(data) <= 128 * 1024 else inspect_bytes.__wrapped__
             return inspect(data, spec.model_dump_json())
 
     @app.get("/api/batches/{task_id}/items/{index}/pcap")
     def download_item(task_id: str, index: int):
-        data, _ = _read_capture(store, queue.get(task_id), index)
+        with store.hold_files(task_id):
+            data, _ = _read_capture(store, queue.get(task_id), index)
         return Response(data, media_type="application/vnd.tcpdump.pcap", headers={
             "Content-Disposition": f'attachment; filename="case-{task_id[:8]}-{index:05d}.pcap"',
         })

@@ -86,6 +86,29 @@ export default function BuilderRawHttp({
 }) {
   const [request, setRequest] = useState(() => message(formatHttp(spec, false)))
   const [response, setResponse] = useState(() => message(formatHttp(spec, true)))
+  const defaultResponse =
+    !spec.response_headers && spec.response_body === 'hello' && spec.response_status === 200
+  const defaultRequest =
+    !spec.request_headers && !spec.request_body && !spec.host && spec.method === 'GET' && spec.url === '/'
+  const example = !!response.text && defaultResponse && response.text === formatHttp(spec, true)
+  const [includeExample, setIncludeExample] = useState(false)
+  const [includeRequest, setIncludeRequest] = useState(false)
+  const pendingRequest =
+    defaultRequest &&
+    !!request.text &&
+    request.text === formatHttp(spec, false) &&
+    !!response.text.trim() &&
+    response.text !== formatHttp(spec, true) &&
+    !spec.exchanges.length &&
+    !spec.overrides.length
+  const pendingExample =
+    example &&
+    !!request.text.trim() &&
+    request.text !== formatHttp(spec, false) &&
+    !spec.exchanges.length &&
+    !spec.overrides.length
+  const requestOnly = !response.text.trim() || (pendingExample && !includeExample)
+  const responseOnly = !request.text.trim() || (pendingRequest && !includeRequest)
   const [auto, setAuto] = useState(spec.auto_content_length)
   const [error, setError] = useState<Error>()
   function submit(event: FormEvent) {
@@ -95,12 +118,16 @@ export default function BuilderRawHttp({
       const originalRes = message(formatHttp(spec, true))
       const patch = httpChanges(
         spec,
-        request.text === originalReq.text && request.lines === originalReq.lines
-          ? originalReq.text
-          : withLines(request),
-        response.text === originalRes.text && response.lines === originalRes.lines
-          ? originalRes.text
-          : withLines(response),
+        responseOnly
+          ? ''
+          : request.text === originalReq.text && request.lines === originalReq.lines
+            ? originalReq.text
+            : withLines(request),
+        requestOnly
+          ? ''
+          : response.text === originalRes.text && response.lines === originalRes.lines
+            ? originalRes.text
+            : withLines(response),
         auto,
       )
       if (Object.keys(patch).length) apply(patch)
@@ -112,10 +139,65 @@ export default function BuilderRawHttp({
   return (
     <Modal title="原始 HTTP" close={close}>
       <form className="stack builder-raw" onSubmit={submit} onChange={() => setError(undefined)}>
-        <p>
-          用空行分隔首部与正文。仅编辑首轮，保留网络配置、后续轮次和专家修改。Host
-          指定的端口会同步到目标端口。
-        </p>
+        <p>用空行分隔首部与正文。只编辑首轮，Host 指定的端口会同步到目标端口。留空一侧可生成单向 HTTP。</p>
+        <div className="row">
+          <strong aria-live="polite">
+            {!request.text.trim() && !response.text.trim()
+              ? '请提供报文'
+              : requestOnly
+                ? '仅请求'
+                : responseOnly
+                  ? '仅响应'
+                  : '请求和响应'}
+            {example && !requestOnly && ' · 将写入示例响应 200 OK / hello'}
+          </strong>
+          {pendingRequest && (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={includeRequest}
+                onChange={(e) => setIncludeRequest(e.target.checked)}
+              />
+              使用左侧示例请求 GET /
+            </label>
+          )}
+          {pendingExample && (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={includeExample}
+                onChange={(e) => setIncludeExample(e.target.checked)}
+              />
+              使用右侧示例响应 200 OK / hello
+            </label>
+          )}
+          {!spec.exchanges.length && !spec.overrides.length && (
+            <>
+              <button
+                className="link"
+                type="button"
+                disabled={!request.text || !response.text}
+                onClick={() => {
+                  setResponse(message(''))
+                  setError(undefined)
+                }}
+              >
+                仅保留请求
+              </button>
+              <button
+                className="link"
+                type="button"
+                disabled={!request.text || !response.text}
+                onClick={() => {
+                  setRequest(message(''))
+                  setError(undefined)
+                }}
+              >
+                仅保留响应
+              </button>
+            </>
+          )}
+        </div>
         <div className="builder-raw-pair">
           <MessageBox label="原始请求" value={request} change={setRequest} />
           <MessageBox label="原始响应" value={response} change={setResponse} />

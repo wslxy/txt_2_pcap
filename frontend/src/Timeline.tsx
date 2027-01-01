@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ApiError, request } from './api'
+import { useNavigate } from 'react-router-dom'
+import { makeToolLink } from './handoff'
 import {
   ArrowLeft,
   ArrowRight,
@@ -141,6 +143,29 @@ function LayersView({ packet }: { packet: Packet }) {
       <div className="packet-foot muted">
         #{packet.index}　Unix 时间 {unixTime(packet)}　载荷 {packet.payload_length} 字节
       </div>
+    </div>
+  )
+}
+function PayloadTools({ packet, projectId }: { packet: Packet; projectId: string }) {
+  const navigate = useNavigate()
+  const { layers, payload_length: length } = packet
+  const network = layers.IPv4 || layers.IPv6
+  if (!network || !length || layers.Fragment || (!layers.TCP && !layers.UDP)) return null
+  const start =
+    (layers.Loopback ? 4 : layers.VLAN ? 18 : 14) +
+    Number(network.header_length) +
+    (layers.TCP ? Number(layers.TCP.header_length) : 8)
+  const hex = packet.hex.replaceAll(' ', '').slice(start * 2, (start + length) * 2)
+  if (!Number.isInteger(start) || hex.length !== length * 2) return null
+  return (
+    <div className="row transfer-payload">
+      <button
+        type="button"
+        className="link"
+        onClick={() => navigate('/tools', { state: makeToolLink(projectId, hex) })}
+      >
+        在工具箱查看载荷 · {length} 字节
+      </button>
     </div>
   )
 }
@@ -588,6 +613,9 @@ export default function Timeline({
         )}
         {packet && tab === '协议字段' && <LayersView packet={packet} />}
         {packet && tab === 'HEX / ASCII' && <HexView packet={packet} />}
+        {packet && subset && tab === 'HEX / ASCII' && (
+          <PayloadTools projectId={subset.projectId} packet={packet} />
+        )}
         {tab === '验证结果' && <ReportView report={report} packets={packets} select={select} />}
       </section>
     </div>

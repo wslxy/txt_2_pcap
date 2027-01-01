@@ -24,7 +24,8 @@ from .schemas import Artifact
 from .migrations import BUSY_MS, SCHEMA_VERSION, begin_write, migrate, version
 
 ACTIVE = {"running", "paused", "queued", "cancelling"}
-HEAVY_FIELDS = {"input_snapshot", "logs", "report", "packets", "items", "files"}
+TERMINAL = {"success", "partial", "failed", "cancelled"}
+HEAVY_FIELDS = {"input_snapshot", "logs", "report", "packets", "items", "files", "pending_files"}
 
 
 class APIError(Exception):
@@ -63,7 +64,7 @@ def project_record(values: dict) -> dict:
 
 
 def public_task(task: dict) -> dict:
-    return {key: value for key, value in task.items() if key != "files"}
+    return {key: value for key, value in task.items() if key not in {"files", "pending_files"}}
 
 
 def checked_path(root: Path, name: str) -> Path:
@@ -136,17 +137,22 @@ class Store:
                                         error_message="服务已重启，任务中断，可重试")
                             task["logs"].append({"time": now(), "message": task["error_message"]})
                             self._write_task(db, task)
+                    for key, raw in db.execute("SELECT id,doc FROM projects").fetchall():
+                        self.expire_tasks(db, key, json.loads(raw).get("retention_days"))
                 self._ready = True
             finally:
                 db.close()
         self.drain_deletions()
 
     @staticmethod
-    def _read(db, table: str, item_id: str) -> dict:
+    def _read(db, table: str, item_id: str, *, include_trash=False) -> dict:
         row = db.execute(f"SELECT doc FROM {table} WHERE id=?", (item_id,)).fetchone()
         if not row:
             raise APIError(404, "NOT_FOUND", "项目、模板或任务不存在")
-        return json.loads(row[0])
+        doc = json.loads(row[0])
+        if table == "tasks" and doc.get("trashed_at") and not include_trash:
+            raise APIError(404, "NOT_FOUND", "任务已移入回收站，请先恢复")
+        return doc
 
     def list_projects(self) -> list[dict]:
         with self.connect() as db:
@@ -185,7 +191,9 @@ class Store:
             rows = db.execute("SELECT id,summary FROM tasks WHERE project_id=?", (project_id,)).fetchall()
             if any(json.loads(summary)["status"] in ACTIVE or task_id in self.downloads for task_id, summary in rows):
                 raise APIError(409, "PROJECT_BUSY", "请先等待任务或下载结束")
-            db.executemany("INSERT INTO pending_deletions VALUES (?)", [(row[0],) for row in rows])
+            if any(json.loads(summary).get("favorite") for _, summary in rows):
+                raise APIError(409, "TASK_PROTECTED", "项目内有收藏任务，请先在任务中心取消收藏")
+            db.executemany("INSERT OR IGNORE INTO pending_deletions VALUES (?)", [(row[0],) for row in rows])
             db.execute("DELETE FROM projects WHERE id=?", (project_id,))
         self.drain_deletions()
 
@@ -193,18 +201,40 @@ class Store:
         """Only remove directories explicitly queued by a committed deletion."""
         with self.file_lock:
             with self.connect() as db:
-                ids = db.execute("SELECT task_id FROM pending_deletions WHERE task_id NOT IN (SELECT id FROM tasks)").fetchall()
+                ids = db.execute("SELECT p.task_id, t.doc FROM pending_deletions p LEFT JOIN tasks t "
+                                 "ON t.id=p.task_id").fetchall()
             completed = []
-            for (key,) in ids:
+            for key, doc in ids:
+                if key in self.downloads:
+                    continue
                 try:
                     path = self.task_dir(key)
-                    if path.exists():
+                    if doc is not None:
+                        # A config-only task is still visible. Retry incomplete file removals
+                        # on startup without ever deleting its config or following a directory.
+                        task = json.loads(doc)
+                        if not task.get("config_only"):
+                            continue
+                        for name in task.get("pending_files", []):
+                            entry = path / name
+                            if (name == "config.json" or entry.parent != path or entry.is_symlink()
+                                    or checked_path(path, name) != entry):
+                                raise APIError(400, "BAD_PATH", "待清理文件路径无效")
+                            if entry.is_file():
+                                entry.unlink()
+                    elif path.exists():
                         shutil.rmtree(path)
                     completed.append((key,))
                 except (OSError, APIError):
                     continue
             if completed:
                 with self.connect(write=True) as db:
+                    for (key,) in completed:
+                        row = db.execute("SELECT doc FROM tasks WHERE id=?", (key,)).fetchone()
+                        if row:
+                            task = json.loads(row[0])
+                            task.pop("pending_files", None)
+                            self._write_task(db, task)
                     db.executemany("DELETE FROM pending_deletions WHERE task_id=?", completed)
 
     @contextmanager
@@ -224,6 +254,51 @@ class Store:
             db.execute("INSERT OR REPLACE INTO batch_checkpoint VALUES (?,?,?,?)",
                        (task_id, item["index"], encode(item), now()))
 
+    @staticmethod
+    def history_rows(db, project_id: str) -> list[dict]:
+        return [json.loads(r[0]) for r in db.execute(
+            "SELECT summary FROM tasks WHERE project_id=? ORDER BY rowid DESC", (project_id,))]
+
+    def protected_ids(self, rows: list[dict]) -> set[str]:
+        # A queued/paused repair can be waiting to reuse its parent's files.
+        parents = {t["source_task_id"] for t in rows if t["status"] in ACTIVE and t.get("source_task_id")}
+        return parents | set(self.downloads) | {
+            t["id"] for t in rows if t["status"] not in TERMINAL or t.get("favorite")}
+
+    @staticmethod
+    def older_than(task: dict, cutoff: datetime, *, retention=False) -> bool:
+        try:
+            stamp = task.get("restored_at") if retention else None
+            return datetime.fromisoformat(stamp or task["finished_at"]) <= cutoff
+        except (KeyError, ValueError, TypeError):
+            return False
+
+    def recycle(self, db, ids: list[str], *, restore=False) -> None:
+        stamp = now()
+        for key in ids:
+            task = self._read(db, "tasks", key, include_trash=True)
+            if restore:
+                task.pop("trashed_at", None)
+                task["restored_at"] = stamp
+            else:
+                task["trashed_at"] = stamp
+            self._write_task(db, task)
+
+    def expire_tasks(self, db, project_id: str, days: int | None) -> None:
+        if days not in (7, 30, 90):
+            return
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        rows = self.history_rows(db, project_id)
+        protected = self.protected_ids(rows)
+        self.recycle(db, [t["id"] for t in rows if t["id"] not in protected and not t.get("trashed_at")
+                          and self.older_than(t, cutoff, retention=True)])
+
+    @staticmethod
+    def purge(db, project_id: str, ids: list[str], total_bytes: int) -> None:
+        db.executemany("INSERT OR IGNORE INTO pending_deletions VALUES (?)", [(key,) for key in ids])
+        db.executemany("DELETE FROM tasks WHERE id=? AND project_id=?", [(key, project_id) for key in ids])
+        db.execute("INSERT INTO cleanup_log VALUES (?,?,?,?)", (now(), project_id, len(ids), total_bytes))
+
     def cleanup(self, project_id: str, days: int, confirmed: list[str] | None = None) -> dict:
         cutoff = datetime.now(timezone.utc) - timedelta(days=days)
         with self.file_lock:
@@ -231,23 +306,18 @@ class Store:
                 self._read(db, "projects", project_id)
                 ids = []
                 total_bytes = 0
-                for key, raw in db.execute("SELECT id,summary FROM tasks WHERE project_id=?", (project_id,)):
-                    task = json.loads(raw)
-                    if task["status"] not in {"success", "partial", "failed", "cancelled"} or key in self.downloads:
-                        continue
-                    try:
-                        if datetime.fromisoformat(task["finished_at"]) > cutoff:
-                            continue
-                    except (ValueError, TypeError):
+                rows = self.history_rows(db, project_id)
+                protected = self.protected_ids(rows)
+                for task in reversed(rows):
+                    key = task["id"]
+                    if key in protected or task.get("trashed_at") or not self.older_than(task, cutoff):
                         continue
                     ids.append(key)
                     total_bytes += sum(p.stat().st_size for p in self.task_dir(key).rglob("*") if p.is_file())
                 if confirmed is not None:
                     if not ids or sorted(ids) != sorted(confirmed):
                         raise APIError(409, "CLEANUP_CHANGED", "可清理的任务已改变，请重新预览")
-                    db.executemany("INSERT INTO pending_deletions VALUES (?)", [(key,) for key in ids])
-                    db.executemany("DELETE FROM tasks WHERE id=?", [(key,) for key in ids])
-                    db.execute("INSERT INTO cleanup_log VALUES (?,?,?,?)", (now(), project_id, len(ids), total_bytes))
+                    self.purge(db, project_id, ids, total_bytes)
             if confirmed is not None:
                 self.drain_deletions()
             return {"task_ids": ids, "count": len(ids), "bytes": total_bytes, "deleted": confirmed is not None}
@@ -347,11 +417,16 @@ class Store:
         folder = self.task_dir(task_id)
         created = False
         try:
-            with self.connect(write=True) as db:
-                self._read(db, "projects", project_id)
+            with self.file_lock, self.connect(write=True) as db:
+                project = self._read(db, "projects", project_id)
+                if task.get("source_task_id"):
+                    source = self._read(db, "tasks", task["source_task_id"])
+                    if source["project_id"] != project_id:
+                        raise APIError(409, "SCOPE_MISMATCH", "复用源任务不属于当前项目")
                 folder.mkdir()
                 created = True
                 self._write_task(db, task, create=True)
+                self.expire_tasks(db, project_id, project.get("retention_days"))
         except Exception:
             if created:
                 folder.rmdir()
@@ -365,15 +440,15 @@ class Store:
             else:
                 self._read(db, "projects", project_id)
                 rows = db.execute("SELECT summary FROM tasks WHERE project_id=? ORDER BY rowid DESC", (project_id,))
-            return [json.loads(row[0]) for row in rows]
+            return [task for row in rows if not (task := json.loads(row[0])).get("trashed_at")]
 
     def task_summary(self, task_id: str) -> dict:
         """Read the existing lightweight row without loading any snapshots or report files."""
         with self.connect() as db:
             row = db.execute("SELECT summary FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if row is None:
+        if row is None or (task := json.loads(row[0])).get("trashed_at"):
             raise APIError(404, "NOT_FOUND", "任务不存在")
-        return json.loads(row[0])
+        return task
 
     def get_task(self, task_id: str, *, include_report=True) -> dict:
         with self.connect() as db:

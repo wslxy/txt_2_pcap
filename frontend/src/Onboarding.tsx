@@ -13,6 +13,9 @@ import {
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react'
+import { useLanguage, setLanguage } from './language'
+import { tourText } from './guideText'
+import './guide-language.css'
 
 export const ONBOARDING_STORAGE_KEY = 'studio.onboarding.v1'
 
@@ -25,18 +28,21 @@ type OnboardingStep = {
   action?: string
 }
 
-const steps: OnboardingStep[] = [
+const chineseSteps: OnboardingStep[] = [
   {
     title: '欢迎来到 Txt2Pcap Studio',
     description: '这是一个本机离线的网络报文构造与 PCAP 验证工作台。',
     detail:
       '你可以从模板开始，也可以逐字段构造 TCP、UDP、ICMP、HTTP、DNS、ARP、MQTT 和 Modbus TCP 报文。所有生成内容都会重新从磁盘读取并验证。',
     icon: Lightbulb,
+    route: '/learn',
+    action: '动手做第一个 PCAP',
   },
   {
     title: '选择一个项目',
     description: '可以直接使用默认项目，或为不同实验创建独立项目。',
-    detail: '在项目管理中设置默认网络地址、描述和标签。导出 ZIP 用于完整备份，分享摘要只保留统计和检查分类。',
+    detail:
+      '在项目管理中设置网络地址、描述和标签。项目 ZIP 包含任务与原件，草稿和回收站不随项目导出。分享摘要只保留统计与检查分类。',
     icon: Folder,
     route: '/projects',
     action: '打开项目管理',
@@ -53,7 +59,7 @@ const steps: OnboardingStep[] = [
     title: '手动构造和逐包编辑',
     description: '从自动模式开始，先观察一条 HTTP 会话的 9 个包。',
     detail:
-      '可以粘贴原始 HTTP，也可以修改「响应」中的正文。试试撤销和重做。切换页面时，本标签页会在内存中保留最近的编辑草稿。',
+      '可以粘贴原始 HTTP 或编辑请求和响应。临时副本刷新后清除。按 Ctrl + S 可保存到本机，也可选择自动保存。',
     icon: SlidersHorizontal,
     route: '/builder',
     action: '打开手动构造',
@@ -96,9 +102,13 @@ const steps: OnboardingStep[] = [
   },
 ]
 
+const englishSteps = chineseSteps.map((item, index) => ({ ...item, ...tourText[index] }))
+
 type OnboardingProps = { onComplete: () => void; onNavigate: (route: string) => void }
 
 export default function Onboarding({ onComplete, onNavigate }: OnboardingProps) {
+  const en = useLanguage() === 'en'
+  const steps = en ? englishSteps : chineseSteps
   const [step, setStep] = useState(0)
   const dialogRef = useRef<HTMLElement>(null)
   const activeElement = document.activeElement
@@ -144,7 +154,7 @@ export default function Onboarding({ onComplete, onNavigate }: OnboardingProps) 
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [onComplete, step])
+  }, [onComplete, step, steps])
 
   const last = step === steps.length - 1
   return (
@@ -153,7 +163,8 @@ export default function Onboarding({ onComplete, onNavigate }: OnboardingProps) 
         ref={dialogRef}
         className="onboarding-card"
         role="dialog"
-        aria-label="新手指导"
+        lang={en ? 'en' : 'zh-CN'}
+        aria-label={en ? 'Getting started' : '新手指导'}
         aria-modal="true"
         aria-describedby="onboarding-detail"
       >
@@ -164,20 +175,37 @@ export default function Onboarding({ onComplete, onNavigate }: OnboardingProps) 
             </span>
             Txt2Pcap Studio
           </span>
-          <button type="button" className="onboarding-skip" onClick={onComplete}>
-            跳过指导
-          </button>
+          <div className="guide-options">
+            <button type="button" className="onboarding-skip" onClick={onComplete}>
+              {en ? 'Skip tour' : '跳过指导'}
+            </button>
+            <button
+              type="button"
+              className="btn small"
+              lang={en ? 'zh-CN' : 'en'}
+              onClick={() => setLanguage(en ? 'zh' : 'en')}
+            >
+              {en ? '简体中文' : 'English'}
+            </button>
+          </div>
         </div>
         <div
           className="onboarding-progress"
-          aria-label={'第 ' + (step + 1) + ' 步，共 ' + steps.length + ' 步'}
+          role="group"
+          aria-label={
+            en
+              ? 'Step ' + (step + 1) + ' of ' + steps.length
+              : '第 ' + (step + 1) + ' 步，共 ' + steps.length + ' 步'
+          }
         >
           {steps.map((item, index) => (
             <button
               type="button"
-              key={item.title}
+              key={item.route}
               className={index === step ? 'active' : index < step ? 'done' : ''}
-              aria-label={'第 ' + (index + 1) + ' 步：' + item.title}
+              aria-label={
+                en ? 'Step ' + (index + 1) + ' · ' + item.title : '第 ' + (index + 1) + ' 步：' + item.title
+              }
               aria-current={index === step ? 'step' : undefined}
               onClick={() => setStep(index)}
             />
@@ -188,7 +216,7 @@ export default function Onboarding({ onComplete, onNavigate }: OnboardingProps) 
             <Icon />
           </div>
           <p className="onboarding-kicker" aria-live="polite">
-            快速上手 · {step + 1} / {steps.length}
+            {en ? 'Getting started' : '快速上手'} · {step + 1} / {steps.length}
           </p>
           <h1 id="onboarding-title" aria-live="polite">
             {current.title}
@@ -205,7 +233,7 @@ export default function Onboarding({ onComplete, onNavigate }: OnboardingProps) 
             disabled={step === 0}
             onClick={() => setStep((value) => value - 1)}
           >
-            <ChevronLeft /> 上一步
+            <ChevronLeft /> {en ? 'Back' : '上一步'}
           </button>
           <div className="onboarding-actions-right">
             {current.route && (
@@ -219,17 +247,20 @@ export default function Onboarding({ onComplete, onNavigate }: OnboardingProps) 
             )}
             {last ? (
               <button type="button" className="btn primary" onClick={onComplete}>
-                <Check /> 开始使用
+                <Check /> {en ? 'Finish' : '开始使用'}
               </button>
             ) : (
               <button type="button" className="btn primary" onClick={() => setStep((value) => value + 1)}>
-                下一步 <ChevronRight />
+                {en ? 'Next' : '下一步'} <ChevronRight />
               </button>
             )}
           </div>
         </div>
         <p className="onboarding-hint">
-          <Play size={14} /> 可以使用键盘左右方向键浏览，Esc 关闭指导
+          <Play size={14} />{' '}
+          {en
+            ? 'Use the left and right arrow keys to browse. Press Esc to close.'
+            : '可以使用键盘左右方向键浏览，Esc 关闭指导'}
         </p>
       </section>
     </div>

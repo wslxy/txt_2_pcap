@@ -10,6 +10,30 @@ python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 
 默认数据目录为 `backend/data`，可在启动前设置环境变量 `TXT2PCAP_DATA`。一个数据目录使用一个 Uvicorn 工作进程。SQLite 保存任务与项目，文件位于 `artifacts/<task_id>/`。服务重启时，仍在运行的任务会转为 `failed` 并记录 `INTERRUPTED`，批量任务可从冻结的配置重试。由于配置、HTTP 头、原始包、上传源文件和导出归档会保留输入明文，建议使用演示数据。
 
+## 1.6.0 个人工作流
+
+| 方法和路径 | 参数与返回 |
+|---|---|
+| POST /generate、/jobs 或 /preview | scenario.http_mode 默认为 pair，可选 request 或 response，只生成指定方向的 HTTP 应用层消息，保留传输层流程。单向只支持首轮。TCP / UDP 可传 request_hex、response_hex，使用成对的十六进制字节，可有空格。只传新正文时清除同方向继承的 HEX |
+| POST /inspect | 本机内存验证，默认 summary_only=true、tshark=false。建议以 application/octet-stream 发送原始字节，也接受 multipart 的 file。只返回状态、计数、检查范围与 summary。summary_only=false 增加报告和带 wire_b64 的帧列表。retained=false，不产生历史任务或下载 URL。最多两份并行，满载返回 429 INSPECTION_BUSY |
+| POST /tasks/{task_id}/rebuild | 从 /analysis 的选中侧传入 project_id、flow（从 1 开始）、sha256。sanitize 默认 true，anonymize 默认 false。返回待确认的 scenario、changes、flow 和文件摘要。仅生成预览用的字段，无新任务。文件变化、项目不匹配、不支持编辑的会话分别返回 409、404 或 422 |
+| GET、POST /projects/{id}/drafts | GET 仅返回草稿摘要。POST 传 name、scenario、expert，revision 初始为 0。返回 201 和 id、revision、name、updated_at。每个项目 50 份，每份最近 10 版 |
+| GET、PUT、DELETE /projects/{id}/drafts/{draft_id} | GET 可用 revision 查询历史版本。PUT 提交完整配置与上次读到的 revision。DELETE 的 revision 为必填查询参数，删除所有版本。并发更新返回 409 DRAFT_CONFLICT，勿覆盖另一窗口的编辑 |
+| GET /projects/{id}/history | 查看保留策略、文件占用、受保护任务和回收站。普通任务接口隐藏回收站内的任务 |
+| POST /projects/{id}/history | action 可选 trash、deduplicate、restore、purge、files，传 task_ids。cleanup 单独传 days。第一次返回候选文件、大小及 fingerprint，再次提交原请求及该字段才执行。范围变化返回 409 HISTORY_CHANGED。files 仅适用于成功单次生成，永久移除制品，保留配置和日志 |
+| POST /projects/{id}/history/favorite | task_id 与布尔值 favorite。已收藏任务受保护 |
+| POST /projects/{id}/history/retention | days 取 0、7、30、90，0 表示永久。先预览，再带上 fingerprint 确认。过期任务只进入回收站 |
+| GET /projects/{id}/export/plan | 返回已结束任务的预估展开大小与条目数、基础开销、压缩和展开上限。不会生成 ZIP |
+| POST /projects/{id}/export | 传 task_ids 非空数组，对可访问的已结束任务打包成可独立导入的项目。任何 ID 丢失或跨项目都会拒绝导出。原 GET 路径仍支持整项目导出 |
+
+单向生成例子（请求体用于 POST /generate）
+
+~~~json
+{"name":"只使用请求","scenario":{"protocol":"http","http_mode":"request","url":"/orders/42","host":"shop.example.test","seed":42,"start_time":1700000000}}
+~~~
+
+HTTP 配对未检查时 semantic_status 为 partial。生成任务 success 仅说明已生成、回读且在当前范围内没有失败项。临时结果、草稿和会话副本预览均不会自动入任务库。前端大文件预扫、筛选、合并和 ZIP 分割完全在浏览器内执行，无需调用大文件上传 API。
+
 ## 1.5.0 验证队列、查找及选包
 
 多文件验证由页面逐份调用 POST /jobs/validate，默认每次只运行一项。这里沿用单份文件的任务、取消、重试、下载和错误码。离开页面不再提交后续项，已被后端接收的任务会继续。各接口均使用 /api 前缀。
@@ -106,9 +130,9 @@ assert len(packets) == task["packet_count"] == 9
 | GET | /templates/{id}/export | 以 project_id 选择项目，下载 JSON 模板 |
 | POST | /templates/import | 以 project_id 选择项目，multipart 字段 file 上传 JSON 模板 |
 
-就绪响应包含 `database`、`artifacts_writable`、`free_bytes`、`reserve_bytes`、`pending_deletions`、`queue` 和 `jobs`。默认磁盘预留 32 MiB，可用 `TXT2PCAP_RESERVE_MIB` 设置。`pending_deletions` 表示尚未清理完成的任务目录数。启动时会重试删除。升级旧数据库前自动创建并检查备份，数据库版本为 2。
+就绪响应包含 `database`、`artifacts_writable`、`free_bytes`、`reserve_bytes`、`pending_deletions`、`queue` 和 `jobs`。默认磁盘预留 32 MiB，可用 `TXT2PCAP_RESERVE_MIB` 设置。`pending_deletions` 表示尚未清理完成的任务目录数。启动时会重试删除。升级旧数据库前自动创建并检查备份，数据库版本为 3。
 
-清理示例为 `POST /projects/default/cleanup`，请求体 `{"days":30}`。返回 `count`、`bytes`、`task_ids` 和 `deleted:false`。确认时把返回的完整列表放入同一路径的 `confirmed_ids`，保留原 `days`。运行中、正在下载和未到期的任务不会进入预览。列表变化时返回 409 与 `CLEANUP_CHANGED`，需重新预览。确认会永久移除任务记录、日志与制品，0 天包含所有符合条件的终态任务。
+清理示例为 `POST /projects/default/cleanup`，请求体 `{"days":30}`。返回 `count`、`bytes`、`task_ids` 和 `deleted:false`。确认时把返回的完整列表放入同一路径的 `confirmed_ids`，保留原 `days`。收藏、回收站、运行中、正在下载、活动批次依赖和未到期的任务不会进入预览。列表变化时返回 409 与 `CLEANUP_CHANGED`，需重新预览。确认会永久移除任务记录、日志与制品，0 天包含所有符合条件的终态任务。
 
 未指定项目时，模板和生成使用 `default`。项目默认配置 `defaults` 为会话字段的子集。内置模板 ID 为 http-get、http-post、http-login、http-401、http-403、http-404、http-500、http-download、tcp-handshake、tcp-rst、udp、dns、icmp、arp、mqtt、modbus。每个模板包含 parameters、scenario、rule、expected_packets、expected_protocol、expected_result、lesson 和 version。预期包数对应模板原始配置，改变 MSS 或正文长度后可能重新分段。
 

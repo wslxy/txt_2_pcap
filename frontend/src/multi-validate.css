@@ -1,3 +1,38 @@
+.validate > section[hidden] {
+  display: none;
+}
+.inspection-modes {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.inspection-modes .muted,
+.inspection-modes .check-row {
+  font-size: 14px;
+}
+.inspection-modes .segments button {
+  font-size: 14px;
+  padding: 8px 12px;
+  transition: none;
+}
+.inspection-result,
+.multi-validate h3,
+.validate .drop-zone strong {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 480px) {
+  .inspection-modes .segments {
+    width: 100%;
+  }
+  .inspection-modes .segments button {
+    flex: 1;
+    padding: 8px 3px;
+  }
+  .validate .drop-zone {
+    padding: 18px 10px;
+    min-height: 146px;
+  }
+}
 .drop-zone.multi-drop {
   min-height: 102px;
   padding: 12px 20px;

@@ -5,11 +5,14 @@ import { ArrowRight, Copy, Download, Layers, Pencil, Plus, Trash2 } from 'lucide
 import { request, upload, useTemplates } from './api'
 import type { Template } from './model'
 import { Failure, ImportFile, Loading, Modal, SafeDownload, Tabs } from './ui'
+import { Star } from 'lucide-react'
+import { useTemplatePins } from './Workspace'
 
 type Action = { type: 'copy' | 'delete'; id: string } | { type: 'import'; file: File }
 export default function Templates({ projectId }: { projectId: string }) {
   const [filter, setFilter] = useState('全部')
   const [category, setCategory] = useState('')
+  const { pins, toggle } = useTemplatePins(projectId)
   const [text, setText] = useState('')
   const [active, setActive] = useState<Template>()
   const [removing, setRemoving] = useState<Template>()
@@ -39,7 +42,7 @@ export default function Templates({ projectId }: { projectId: string }) {
   const matches = entries.filter(
     (t) =>
       (!category || t.category === category) &&
-      (filter === '全部' || (filter === '内置') === t.builtin) &&
+      (filter === '全部' || (filter === '收藏' ? pins.includes(t.id) : (filter === '内置') === t.builtin)) &&
       [t.name, t.description, t.expected_protocol]
         .join(' ')
         .toLowerCase()
@@ -80,7 +83,7 @@ export default function Templates({ projectId }: { projectId: string }) {
             ))}
           </select>
         </div>
-        <Tabs items={['全部', '内置', '自定义']} value={filter} change={setFilter} />
+        <Tabs items={['全部', '内置', '自定义', '收藏']} value={filter} change={setFilter} />
         <Failure error={templates.error} retry={templates.refetch} />
         {templates.isPending && <Loading />}
         {templates.isSuccess && !matches.length && <p className="empty">暂无匹配模板</p>}
@@ -100,6 +103,16 @@ export default function Templates({ projectId }: { projectId: string }) {
               </span>
             </div>
             <div className="row compact">
+              <button
+                type="button"
+                className="icon-btn"
+                aria-pressed={pins.includes(item.id)}
+                aria-label={'收藏模板 ' + item.name}
+                title={pins.includes(item.id) ? '取消收藏' : '收藏模板'}
+                onClick={() => toggle(item.id)}
+              >
+                <Star fill={pins.includes(item.id) ? '#ffcd33' : 'none'} />
+              </button>
               <button
                 type="button"
                 className="icon-btn"

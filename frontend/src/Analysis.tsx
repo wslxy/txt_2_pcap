@@ -5,6 +5,7 @@ import { ArrowLeftRight, ArrowRight, ChevronLeft, ChevronRight, Copy, FileUp, Ne
 import { request, useTasks } from './api'
 import { dateTime, type Task } from './model'
 import StreamSearch, { type StreamHit } from './StreamSearch'
+import { Rebuild } from './Rebuild'
 import { Failure, Loading, Tabs } from './ui'
 import './analysis.css'
 
@@ -116,6 +117,7 @@ function PacketLink({ task, packet }: { task: string; packet: number | null }) {
 }
 
 interface PickerProps {
+  projectId: string
   side: 'A' | 'B'
   tasks: Task[]
   task: string
@@ -123,7 +125,7 @@ interface PickerProps {
   select: (id: string) => void
   selectFlow: (flow: number) => void
 }
-function Picker({ side, tasks, task, data, select, selectFlow }: PickerProps) {
+function Picker({ side, tasks, task, data, select, selectFlow, projectId }: PickerProps) {
   const selected = data?.selected
   return (
     <section className="panel panel-body stack analysis-picker">
@@ -181,6 +183,16 @@ function Picker({ side, tasks, task, data, select, selectFlow }: PickerProps) {
               <span className="chip">{selected.transport}</span>
               <span>{time(selected.duration_ms)}</span>
               <span>{selected.close}</span>
+              {data.subset_ready && ['TCP', 'UDP'].includes(selected.transport) && (
+                <Rebuild
+                  key={task + '-' + selected.id}
+                  taskId={task}
+                  projectId={projectId}
+                  flow={selected.id}
+                  sha256={data.sha256}
+                  label={'编辑 ' + side + ' 副本'}
+                />
+              )}
               <span>
                 首包 <PacketLink task={task} packet={selected.first} />
               </span>
@@ -742,6 +754,7 @@ export default function Analysis({ projectId }: { projectId: string }) {
           <div className="analysis-grid">
             <Picker
               side="A"
+              projectId={projectId}
               tasks={choices}
               task={left}
               data={data?.left}
@@ -750,6 +763,7 @@ export default function Analysis({ projectId }: { projectId: string }) {
             />
             <Picker
               side="B"
+              projectId={projectId}
               tasks={choices}
               task={right}
               data={data?.right}

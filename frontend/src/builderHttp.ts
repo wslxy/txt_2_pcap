@@ -47,20 +47,23 @@ export function updateStatus(spec: Scenario, status: number | null) {
 }
 
 export function parseHttp(request: string, response: string, auto: boolean): Partial<Scenario> {
+  const hasRequest = !!request.trim()
+  const hasResponse = !!response.trim()
+  if (!hasRequest && !hasResponse) throw new Error('至少提供一条 HTTP 请求或响应。')
   const req = splitMessage(request, '请求')
   const res = splitMessage(response, '响应')
   const start = requestLine.exec(req.line)
-  if (!start) throw new Error('请求首行应包含方法、路径与 HTTP/1.0 或 HTTP/1.1。')
+  if (hasRequest && !start) throw new Error('请求首行应包含方法、路径与 HTTP/1.0 或 HTTP/1.1。')
   const status = responseLine.exec(res.line)
-  if (!status) throw new Error('响应首行应包含 HTTP 版本和 100 至 599 的状态码。')
+  if (hasResponse && !status) throw new Error('响应首行应包含 HTTP 版本和 100 至 599 的状态码。')
   const hosts = req.headers.filter((h) => hostHeader.test(h))
   const host = hosts[0]?.slice(5).trim() || ''
-  if (hosts.length !== 1 || !host) throw new Error('请求中应填写一个非空的 Host 字段。')
+  if (hasRequest && (hosts.length !== 1 || !host)) throw new Error('请求中应填写一个非空的 Host 字段。')
   const authority = /^(?:\[[^\]\s]+\]|[^:\s\[\]]+)(?::([0-9]{1,5}))?$/.exec(host)
-  if (!authority || (authority[1] && (+authority[1] < 1 || +authority[1] > 65535))) {
+  if (hasRequest && (!authority || (authority[1] && (+authority[1] < 1 || +authority[1] > 65535)))) {
     throw new Error('Host 格式有误，IPv6 请使用方括号，端口范围为 1 至 65535。')
   }
-  const code = Number(status[2])
+  const code = status ? Number(status[2]) : 200
   if (auto && res.body && (code < 200 || code === 204 || code === 304)) {
     throw new Error('该响应状态码不允许正文，请清空响应体后再应用。')
   }
@@ -78,22 +81,24 @@ export function parseHttp(request: string, response: string, auto: boolean): Par
     return !auto || !lengthHeader.test(header)
   }
   const fields = req.headers.filter((h) => !hostHeader.test(h) && keepHeader(h))
-  if (start[3] === 'HTTP/1.0') fields.unshift(req.line)
+  if (start?.[3] === 'HTTP/1.0') fields.unshift(req.line)
   return {
-    method: start[1],
-    url: start[2],
+    http_mode: !hasRequest ? 'response' : !hasResponse ? 'request' : 'pair',
+    method: start?.[1] ?? 'GET',
+    url: start?.[2] ?? '/',
     host,
-    ...(authority[1] ? { server_port: Number(authority[1]) } : {}),
+    ...(authority?.[1] ? { server_port: Number(authority[1]) } : {}),
     request_headers: fields.join('\n'),
     request_body: req.body,
     response_status: code,
-    response_headers: [res.line, ...res.headers.filter(keepHeader)].join('\n'),
+    response_headers: hasResponse ? [res.line, ...res.headers.filter(keepHeader)].join('\n') : '',
     response_body: res.body,
     auto_content_length: auto,
   }
 }
 
 export function formatHttp(spec: Scenario, response: boolean) {
+  if (spec.http_mode === (response ? 'request' : 'response')) return ''
   const rawHeaders = response ? spec.response_headers : spec.request_headers
   const body = response ? spec.response_body : spec.request_body
   const headers = rawHeaders.trim() ? rawHeaders.trim().split(/\r\n?|\n/) : []
@@ -134,6 +139,16 @@ export function httpChanges(spec: Scenario, request: string, response: string, a
   const changedLengthMode = auto !== spec.auto_content_length
   const patch: Partial<Scenario> = {}
   const parsed = parseHttp(request, response, auto)
+  if (parsed.http_mode !== spec.http_mode) {
+    if (spec.exchanges.length || spec.http_pipelining)
+      throw new Error('多轮会话需要双向消息。请先移除附加轮次，再使用单向 HTTP。')
+    if (spec.overrides.length) throw new Error('切换消息方向会改变包号，请先清空逐包编辑。')
+    patch.http_mode = parsed.http_mode
+    if (parsed.http_mode === 'request')
+      Object.assign(patch, { response_headers: '', response_body: '', response_status: 200 })
+    if (parsed.http_mode === 'response')
+      Object.assign(patch, { request_headers: '', request_body: '', method: 'GET', url: '/', host: '' })
+  }
   if (changedLengthMode) patch.auto_content_length = auto
   if (oldReq.body !== newReq.body) patch.request_body = parsed.request_body
   if (oldRes.body !== newRes.body) patch.response_body = parsed.response_body
@@ -141,7 +156,7 @@ export function httpChanges(spec: Scenario, request: string, response: string, a
     .find((h) => hostHeader.test(h))
     ?.slice(5)
     .trim()
-  if (oldHost !== parsed.host) {
+  if (parsed.http_mode !== 'response' && oldHost !== parsed.host) {
     patch.host = parsed.host
     if (parsed.server_port) patch.server_port = parsed.server_port
     else if (spec.server_port && oldHost?.endsWith(':' + spec.server_port)) patch.server_port = null

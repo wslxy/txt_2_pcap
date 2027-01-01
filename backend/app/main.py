@@ -27,6 +27,11 @@ from .services.capture_io import capture_response, verified_artifact
 from .services.captures import generate, preview, validate_upload
 from .services.analysis import register_analysis
 from .services.sharing import register_sharing
+from .services.drafts import register_drafts
+from .services.export_parts import register_exports
+from .services.history import register_history
+from .services.rebuild import register_rebuild
+from .services.inspection import register_inspection
 from .services.subsets import register_subsets
 from .services.jobs import CaptureJobs
 from .services.previews import PreviewCache
@@ -57,7 +62,7 @@ def _request_limit(path: str) -> int:
         return 64 * 1024
     if path == "/api/projects/import":
         return MAX_ARCHIVE + MIB
-    if path in {"/api/validate", "/api/jobs/validate"} or path.startswith("/api/batches"):
+    if path in {"/api/validate", "/api/jobs/validate", "/api/inspect"} or path.startswith("/api/batches"):
         return MAX_CAPTURE_SIZE + MIB
     return 4 * MIB
 
@@ -373,6 +378,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     _task_routes(api, store, jobs, previews)
     register_analysis(api, store)
     register_sharing(api, store)
+    register_drafts(api, store)
+    register_exports(api, store)
+    register_history(api, store)
+    register_rebuild(api, store)
+    register_inspection(api, store)
     register_subsets(api, store)
     app.include_router(api)
     from backend.batches import register_batches
