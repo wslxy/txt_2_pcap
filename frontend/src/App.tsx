@@ -118,7 +118,10 @@ export default function App() {
     if (location.pathname.startsWith('/tasks/')) navigate('/tasks')
     else if (location.pathname === '/analysis') navigate('/analysis', { replace: true })
     else if (location.pathname.startsWith('/batch/')) navigate('/batch')
-    else if (location.pathname === '/builder') navigate('/builder', { replace: true, state: null })
+    // The project key already creates a fresh editor. Replacing the same empty route
+    // asynchronously would mount it again and could discard the first edits or dialog.
+    else if (location.pathname === '/builder' && location.state != null)
+      navigate('/builder', { replace: true, state: null })
   }
   function completeOnboarding() {
     safeSet(ONBOARDING_STORAGE_KEY, 'done')
